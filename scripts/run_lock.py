@@ -25,11 +25,18 @@ Exit codes:
 
 Owner file format (one `key: value` line each, ISO 8601 UTC timestamps):
   token: <unique run token>
-  pid: <int>
+  pid: <int>              # the DURABLE owner pid when --owner-pid is passed,
+                          # else run_lock.py's own (transient) pid
   host: <str>
   cwd: <str>
   start: <ISO8601 UTC>
   lease_until: <ISO8601 UTC>
+  pid_trusted: true       # present ONLY when --owner-pid was supplied
+
+Liveness/reclaim: the LEASE is authoritative. run_lock.py is a short-lived CLI
+subprocess, so a pid it records for itself dies right after acquire and is NOT
+trusted — only a caller-supplied same-host owner pid (pid_trusted) can shortcut
+the lease when it is provably dead. A dead UNTRUSTED pid never means abandoned.
 
 Stdlib only (Python 3.11+): argparse, pathlib, os, socket, json, datetime.
 """
@@ -48,7 +55,7 @@ LOCK_DIR_NAME = ".automation.lock"
 WORKSPACE_LOCKS_SUBDIR = ".workspace-locks"
 OWNER_FILE_NAME = "owner"
 DEFAULT_LEASE_MINUTES = 120
-OWNER_FIELDS = ("token", "pid", "host", "cwd", "start", "lease_until")
+OWNER_FIELDS = ("token", "pid", "host", "cwd", "start", "lease_until", "pid_trusted")
 EXIT_USAGE = 1
 EXIT_DEFER = 2
 
@@ -147,28 +154,58 @@ def write_owner(lock_dir: Path, owner: dict) -> None:
     (lock_dir / OWNER_FILE_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def build_owner(lease_minutes: int) -> dict:
+def build_owner(lease_minutes: int, owner_pid: int | None = None) -> dict:
+    """Build an owner record. `owner_pid` is the DURABLE pid of the run that
+    holds the lock (the long-lived agent), supplied by the caller via
+    --owner-pid. run_lock.py itself is a short-lived CLI subprocess, so its own
+    os.getpid() dies moments after acquire and must NOT be trusted for reclaim —
+    we mark `pid_trusted` only when a caller-supplied owner pid is recorded."""
     start = _utcnow()
-    pid = os.getpid()
+    proc_pid = os.getpid()
+    trusted = owner_pid is not None
+    pid = owner_pid if trusted else proc_pid
     host = socket.gethostname()
     start_iso = _iso(start)
-    return {
-        "token": make_token(pid, host, start_iso),
+    owner = {
+        # token stays unique per acquisition regardless of the recorded pid.
+        "token": make_token(proc_pid, host, start_iso),
         "pid": str(pid),
         "host": host,
         "cwd": os.getcwd(),
         "start": start_iso,
         "lease_until": _iso(start + timedelta(minutes=lease_minutes)),
     }
+    if trusted:
+        owner["pid_trusted"] = "true"
+    return owner
 
 
 def is_abandoned(owner: dict | None) -> bool:
-    """True only when PID is provably dead AND the lease has expired."""
+    """Whether a lock may be reclaimed.
+
+    A TRUSTED same-host owner pid (recorded via --owner-pid) is ground truth in
+    BOTH directions: alive -> the run is genuinely working, never abandoned even
+    past its lease; dead -> abandoned immediately, no need to wait out the lease.
+
+    Otherwise the LEASE is authoritative: run_lock.py runs as a transient CLI
+    subprocess, so a pid it records for itself is dead within milliseconds of
+    acquire and means nothing — for an untrusted (or different-host) owner we
+    cannot verify liveness, so a lock is abandoned only once its lease expires.
+    A dead UNTRUSTED pid on an unexpired lease is NOT abandoned (that mistaken
+    shortcut would reclaim locks held by live runs)."""
     if owner is None:
         return True
-    pid_alive = _owner_pid_alive(owner)
-    lease_expired = _owner_lease_expired(owner)
-    return (not pid_alive) and lease_expired
+    if _owner_pid_trusted(owner) and _owner_same_host(owner):
+        return not _owner_pid_alive(owner)
+    return _owner_lease_expired(owner)
+
+
+def _owner_pid_trusted(owner: dict) -> bool:
+    return str(owner.get("pid_trusted", "")).strip().lower() == "true"
+
+
+def _owner_same_host(owner: dict) -> bool:
+    return owner.get("host") == socket.gethostname()
 
 
 def _owner_pid_alive(owner: dict) -> bool:
@@ -189,14 +226,15 @@ def _owner_lease_expired(owner: dict) -> bool:
         return True
 
 
-def _acquire_single(lock_dir: Path, lease_minutes: int) -> dict | None:
+def _acquire_single(lock_dir: Path, lease_minutes: int,
+                     owner_pid: int | None = None) -> dict | None:
     """Try to mkdir + write owner. Returns the owner dict on success, else None
     (lock already existed — caller decides DEFER vs. something else)."""
     try:
         os.mkdir(lock_dir)
     except FileExistsError:
         return None
-    owner = build_owner(lease_minutes)
+    owner = build_owner(lease_minutes, owner_pid=owner_pid)
     write_owner(lock_dir, owner)
     return owner
 
@@ -233,7 +271,8 @@ def _job_lock_dir(job_dir: Path) -> Path:
 def cmd_acquire(args: argparse.Namespace) -> int:
     job_dir = Path(args.job_dir)
     job_lock = _job_lock_dir(job_dir)
-    job_owner = _acquire_single(job_lock, args.lease_minutes)
+    owner_pid = getattr(args, "owner_pid", None)
+    job_owner = _acquire_single(job_lock, args.lease_minutes, owner_pid=owner_pid)
     if job_owner is None:
         existing = parse_owner(job_lock)
         print(_defer_line(existing))
@@ -245,7 +284,7 @@ def cmd_acquire(args: argparse.Namespace) -> int:
     for workspace in args.workspace or []:
         ws_lock = _workspace_lock_dir(locks_root, workspace)
         ws_lock.parent.mkdir(parents=True, exist_ok=True)
-        ws_owner = _acquire_single(ws_lock, args.lease_minutes)
+        ws_owner = _acquire_single(ws_lock, args.lease_minutes, owner_pid=owner_pid)
         if ws_owner is None:
             # Contended: transparently reclaim ONLY if the holder is provably
             # abandoned (dead pid AND expired lease), with read-back confirm.
@@ -254,7 +293,8 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             # run on that checkout until its lease naturally expires.
             existing = parse_owner(ws_lock)
             if is_abandoned(existing):
-                ws_owner = _reclaim_lock_dir(ws_lock, args.lease_minutes)
+                ws_owner = _reclaim_lock_dir(ws_lock, args.lease_minutes,
+                                             owner_pid=owner_pid)
                 if ws_owner is not None:
                     reclaimed_notes.append(
                         (workspace,
@@ -295,14 +335,15 @@ def _rmdir_lock(lock_dir: Path) -> None:
     lock_dir.rmdir()
 
 
-def _reclaim_lock_dir(lock_dir: Path, lease_minutes: int) -> dict | None:
+def _reclaim_lock_dir(lock_dir: Path, lease_minutes: int,
+                      owner_pid: int | None = None) -> dict | None:
     """Remove a lock dir and atomically re-acquire it, reading back to confirm
     we hold OUR token. Returns the new owner on success, else None (a racing run
     beat us to it). Callers MUST have already confirmed is_abandoned(owner) — this
     is the shared reclaim core for both the job lock and abandoned workspace locks,
-    preserving the dead-pid-AND-expired-lease + read-back-confirm invariant."""
+    preserving the lease/trusted-pid abandonment + read-back-confirm invariant."""
     _rmdir_lock(lock_dir)
-    new_owner = _acquire_single(lock_dir, lease_minutes)
+    new_owner = _acquire_single(lock_dir, lease_minutes, owner_pid=owner_pid)
     if new_owner is None:
         return None
     confirm = parse_owner(lock_dir)
@@ -341,8 +382,9 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
         print(_defer_line(owner))
         return EXIT_DEFER
 
+    owner_pid = getattr(args, "owner_pid", None)
     old_token = owner.get("token", "<unknown>") if owner else "<unknown>"
-    new_owner = _reclaim_lock_dir(job_lock, DEFAULT_LEASE_MINUTES)
+    new_owner = _reclaim_lock_dir(job_lock, DEFAULT_LEASE_MINUTES, owner_pid=owner_pid)
     if new_owner is None:
         # Another run beat us to it during the reclaim window.
         print(_defer_line(parse_owner(job_lock)))
@@ -363,7 +405,7 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
             print(f"DEFER-WORKSPACE {workspace} still held by "
                   f"{ws_owner.get('token') if ws_owner else '<unknown>'}")
             continue
-        reclaimed = _reclaim_lock_dir(ws_lock, DEFAULT_LEASE_MINUTES)
+        reclaimed = _reclaim_lock_dir(ws_lock, DEFAULT_LEASE_MINUTES, owner_pid=owner_pid)
         if reclaimed is None:
             print(f"DEFER-WORKSPACE {workspace} lost reclaim race")
         else:
@@ -447,7 +489,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def _add_common_lock_args(p: argparse.ArgumentParser, *, with_lease: bool = False,
-                           with_workspace: bool = False) -> None:
+                           with_workspace: bool = False,
+                           with_owner_pid: bool = False) -> None:
     p.add_argument("job_dir", help="job directory containing the lock")
     p.add_argument("--locks-root", default="~/.codex/automations",
                     help="root for workspace locks (default: ~/.codex/automations; "
@@ -458,6 +501,12 @@ def _add_common_lock_args(p: argparse.ArgumentParser, *, with_lease: bool = Fals
     if with_workspace:
         p.add_argument("--workspace", action="append", default=None,
                         help="workspace path to also lock (repeatable, in order)")
+    if with_owner_pid:
+        p.add_argument("--owner-pid", type=int, default=None,
+                        help="pid of the DURABLE owning run (e.g. $$ from the "
+                             "managed block); recorded as a trusted pid so a "
+                             "crashed run can be reclaimed before its lease "
+                             "expires. Omit and the lease alone governs reclaim.")
 
 
 def main(argv: list[str]) -> int:
@@ -466,7 +515,7 @@ def main(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="command", required=True)
 
     a = sub.add_parser("acquire", help="acquire the job lock (+ optional workspace locks)")
-    _add_common_lock_args(a, with_lease=True, with_workspace=True)
+    _add_common_lock_args(a, with_lease=True, with_workspace=True, with_owner_pid=True)
     a.set_defaults(func=cmd_acquire)
 
     s = sub.add_parser("status", help="print lock status as JSON")
@@ -481,7 +530,7 @@ def main(argv: list[str]) -> int:
     rc = sub.add_parser("reclaim",
                          help="reclaim a provably-abandoned job lock (+ optional "
                               "abandoned workspace locks)")
-    _add_common_lock_args(rc, with_workspace=True)
+    _add_common_lock_args(rc, with_workspace=True, with_owner_pid=True)
     rc.set_defaults(func=cmd_reclaim)
 
     rp = sub.add_parser("reap",

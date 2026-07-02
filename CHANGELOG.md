@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4] — 2026-07-02
+
+Fixes the lock-liveness model after a live-fleet incident: a job lock's recorded
+`pid` was `run_lock.py`'s own transient CLI-subprocess pid, which dies within
+milliseconds of acquire — so it read "dead" for every lock and was never a real
+liveness signal. That made "the pid is dead, so the owner crashed" reasoning
+wrong (it would wrongly reclaim a lock held by a still-running agent), while the
+lease was silently doing all the real work.
+
+### Fixed
+- `run_lock.is_abandoned` now treats a **trusted, same-host** owner pid (recorded
+  via `--owner-pid`) as ground truth in both directions — alive ⇒ never abandoned
+  even past its lease; dead ⇒ abandoned immediately — and otherwise makes the
+  **lease authoritative**. A dead **untrusted** pid on an unexpired lease is no
+  longer treated as abandoned, so `reclaim`/`reap`/`acquire` can never take over a
+  lock a live run holds. This also corrects a pid-reuse false positive where an
+  untrusted live pid could keep an expired-lease lock blocked indefinitely.
+
+### Added
+- `run_lock.py acquire`/`reclaim` accept `--owner-pid <pid>` — the durable pid of
+  the owning run. When supplied, the owner is recorded with `pid_trusted: true`
+  and a crashed run is reclaimable before its lease expires; the recorded `token`
+  still derives from run_lock's own pid so it stays unique per acquisition. Omit
+  it and the lease alone governs reclaim (default, backward-compatible). Not wired
+  into the managed block by default: a per-command shell `$$` is not durable, so
+  trusting it would re-introduce the very bug this fixes — activation needs a
+  genuinely long-lived owner pid.
+
 ## [0.7.3] — 2026-07-02
 
 Workspace-lock reclaim, driven by an audit of the overnight Codex fleet: crashed/timed-out
