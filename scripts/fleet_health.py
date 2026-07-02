@@ -23,6 +23,12 @@ root, evaluates five independent flags:
                       returns None, or schema=="legacy" with empty raw).
   (e) HUGE-MEMORY     `memory.md` larger than 32 KiB.
 
+Additionally, per agent it reports fleet-level:
+  (f) WORKSPACE-LOCK-STALE  a `<automations_root>/.workspace-locks/*.lock` whose
+                      owner is provably abandoned (dead pid AND expired lease per
+                      run_lock.is_abandoned) — a leaked lock that blocks future
+                      acquires on that checkout until `run_lock.py reap` removes it.
+
 Flags (b) and (c) apply only to ACTIVE jobs (see `_is_active`); (a), (d), (e)
 apply regardless of status. This tool NEVER writes or modifies a job — it
 only reads. Malformed/missing/unreadable files degrade to "flag it" or
@@ -69,12 +75,14 @@ INACTIVE_STATUSES = {"disabled", "archived", "paused", "inactive", "off"}
 
 DEFAULT_OVERDUE_WINDOW_HOURS = 26
 MEMORY_SIZE_LIMIT_BYTES = 32 * 1024  # 32 KiB
+WORKSPACE_LOCKS_SUBDIR = ".workspace-locks"  # mirrors run_lock.WORKSPACE_LOCKS_SUBDIR
 
 FLAG_LOCK_EXPIRED = "LOCK-EXPIRED"
 FLAG_OVERDUE = "OVERDUE"
 FLAG_EMPTY_RUNS = "EMPTY-RUNS"
 FLAG_BLANK_LASTRUN = "BLANK-LASTRUN"
 FLAG_HUGE_MEMORY = "HUGE-MEMORY"
+FLAG_WORKSPACE_LOCK_STALE = "WORKSPACE-LOCK-STALE"
 
 
 def _utcnow() -> datetime:
@@ -282,10 +290,49 @@ def _iter_job_dirs(automations_root: Path, adapter: dict) -> list[Path]:
         return []
 
 
+def _scan_workspace_locks(root: Path, agent_name: str) -> list[dict]:
+    """Report abandoned (dead pid AND expired lease) workspace locks under
+    <root>/.workspace-locks/ — leaked locks that block future acquires until
+    reaped. Uses the same run_lock.is_abandoned invariant that acquire/reap use,
+    so everything reported here is exactly what `run_lock.py reap` would remove.
+    Never raises."""
+    ws_root = root / WORKSPACE_LOCKS_SUBDIR
+    if not ws_root.is_dir():
+        return []
+    try:
+        entries = sorted(ws_root.iterdir())
+    except OSError:
+        return []
+    stale: list[dict] = []
+    for lock_dir in entries:
+        if not lock_dir.is_dir() or not lock_dir.name.endswith(".lock"):
+            continue
+        try:
+            owner = run_lock.parse_owner(lock_dir)
+            abandoned = run_lock.is_abandoned(owner)
+        except Exception:
+            owner, abandoned = None, True
+        if not abandoned:
+            continue
+        owner = owner or {}
+        stale.append({
+            "agent": agent_name,
+            "lock": lock_dir.name,
+            "flags": [FLAG_WORKSPACE_LOCK_STALE],
+            "detail": {
+                "token": owner.get("token"),
+                "pid": owner.get("pid"),
+                "lease_until": owner.get("lease_until"),
+            },
+        })
+    return stale
+
+
 def scan_fleet(home: Path) -> dict:
     """Scan every dir-layout agent under `home`. Returns
-    {jobs: [...], summary: {...}} — never raises."""
+    {jobs: [...], workspace_locks: [...], summary: {...}} — never raises."""
     jobs: list[dict] = []
+    workspace_locks: list[dict] = []
     agents_scanned: list[str] = []
 
     for agent_name, adapter in agent_adapters.ADAPTERS.items():
@@ -304,35 +351,49 @@ def scan_fleet(home: Path) -> dict:
             if flagged is not None:
                 flagged["agent"] = agent_name
                 jobs.append(flagged)
+        workspace_locks.extend(_scan_workspace_locks(root, agent_name))
 
     flag_counts: dict[str, int] = {}
     for job in jobs:
         for f in job["flags"]:
             flag_counts[f] = flag_counts.get(f, 0) + 1
+    if workspace_locks:
+        flag_counts[FLAG_WORKSPACE_LOCK_STALE] = len(workspace_locks)
 
     summary = {
         "agents_scanned": agents_scanned,
         "jobs_flagged": len(jobs),
+        "stale_workspace_locks": len(workspace_locks),
         "flag_counts": flag_counts,
-        "healthy": len(jobs) == 0,
+        "healthy": len(jobs) == 0 and len(workspace_locks) == 0,
     }
-    return {"jobs": jobs, "summary": summary}
+    return {"jobs": jobs, "workspace_locks": workspace_locks, "summary": summary}
 
 
 def _print_table(result: dict) -> None:
     jobs = result["jobs"]
+    ws_stale = result.get("workspace_locks", [])
     summary = result["summary"]
-    if not jobs:
+    if not jobs and not ws_stale:
         print(f"Fleet clean — {len(summary['agents_scanned'])} agent(s) scanned, "
-              f"0 jobs flagged.")
+              f"0 jobs flagged, 0 stale workspace locks.")
         return
-    header = f"{'AGENT':<10} {'JOB':<40} FLAGS"
-    print(header)
-    print("-" * len(header))
-    for job in jobs:
-        print(f"{job['agent']:<10} {job['id']:<40} {', '.join(job['flags'])}")
-    print()
-    print(f"{summary['jobs_flagged']} job(s) flagged across "
+    if jobs:
+        header = f"{'AGENT':<10} {'JOB':<40} FLAGS"
+        print(header)
+        print("-" * len(header))
+        for job in jobs:
+            print(f"{job['agent']:<10} {job['id']:<40} {', '.join(job['flags'])}")
+        print()
+    if ws_stale:
+        wheader = f"{'AGENT':<10} {'WORKSPACE LOCK':<52} FLAG"
+        print(wheader)
+        print("-" * len(wheader))
+        for w in ws_stale:
+            print(f"{w['agent']:<10} {w['lock']:<52} {', '.join(w['flags'])}")
+        print()
+    print(f"{summary['jobs_flagged']} job(s) flagged, "
+          f"{summary['stale_workspace_locks']} stale workspace lock(s) across "
           f"{len(summary['agents_scanned'])} agent(s): {summary['flag_counts']}")
 
 
@@ -353,7 +414,8 @@ def main(argv: list[str]) -> int:
     else:
         _print_table(result)
 
-    return 1 if result["summary"]["jobs_flagged"] else 0
+    return 1 if (result["summary"]["jobs_flagged"]
+                 or result["summary"]["stale_workspace_locks"]) else 0
 
 
 if __name__ == "__main__":
