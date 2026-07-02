@@ -963,23 +963,24 @@ def test_reclaim_legacy_abandoned(root: Path) -> None:
           "old_token=legacy-dead-token" in result.stdout, result.stdout)
 
 
-@register("legacy-format lock defers reclaim while pid is live OR lease is in the future")
+@register("legacy-format lock defers reclaim while its lease is unexpired (pid untrusted)")
 def test_reclaim_legacy_not_abandoned(root: Path) -> None:
     now = datetime.now(timezone.utc)
 
-    # (i) live pid (this process) + past lease -> still live -> DEFER.
-    live_job = make_job_dir(root, "legacy-live-pid")
+    # (i) legacy lock (no pid_trusted) with an UNEXPIRED lease -> DEFER. The
+    # recorded pid is not trusted, so the lease governs regardless of pid state.
+    live_job = make_job_dir(root, "legacy-unexpired")
     live_lock = live_job / ".automation.lock"
     _write_owner(
         live_lock,
         "run_token=legacy-live-token\n"
         f"pid={os.getpid()}\n"
-        f"started_at={(now - timedelta(minutes=70)).isoformat()}\n"
-        f"lease_until={(now - timedelta(minutes=5)).isoformat()}\n",
+        f"started_at={(now - timedelta(minutes=5)).isoformat()}\n"
+        f"lease_until={(now + timedelta(minutes=60)).isoformat()}\n",
     )
     r_live = run_lock("reclaim", str(live_job))
-    check("legacy live-pid reclaim defers (exit 2)", r_live.returncode == 2, r_live.stdout)
-    check("legacy live-pid lock left in place", (live_lock / "owner").is_file())
+    check("legacy unexpired-lease reclaim defers (exit 2)", r_live.returncode == 2, r_live.stdout)
+    check("legacy unexpired-lease lock left in place", (live_lock / "owner").is_file())
 
     # (ii) dead pid + future lease -> lease not expired -> DEFER.
     future_job = make_job_dir(root, "legacy-future-lease")
@@ -1163,6 +1164,93 @@ def test_fleet_health_workspace_lock_stale(root: Path) -> None:
     check("exit nonzero when a stale workspace lock exists", rc == 1, str(data))
     check("WORKSPACE-LOCK-STALE in flag_counts",
           "WORKSPACE-LOCK-STALE" in data["summary"]["flag_counts"], str(data["summary"]))
+
+
+# --- v0.7.4: trusted owner-pid governs fast reclaim; lease stays authoritative -
+def _owner_body(*, pid, lease_until, token="t", host=None, trusted=False,
+                start=None) -> str:
+    host = host if host is not None else RUN_LOCK_MOD.socket.gethostname()
+    start = start if start is not None else (lease_until - timedelta(minutes=60))
+    lines = [f"token: {token}", f"pid: {pid}", f"host: {host}",
+             "cwd: /tmp/test", f"start: {start.isoformat()}",
+             f"lease_until: {lease_until.isoformat()}"]
+    if trusted:
+        lines.append("pid_trusted: true")
+    return "\n".join(lines) + "\n"
+
+
+@register("acquire --owner-pid records a trusted owner pid (pid_trusted=true)")
+def test_acquire_owner_pid_records_trusted(root: Path) -> None:
+    job = make_job_dir(root, "op-acq")
+    res = run_lock("acquire", str(job), "--owner-pid", str(os.getpid()))
+    check("acquire --owner-pid exit 0", res.returncode == 0, res.stdout + res.stderr)
+    check("stdout begins ACQUIRED", res.stdout.startswith("ACQUIRED"), res.stdout)
+    owner = RUN_LOCK_MOD.parse_owner(job / ".automation.lock")
+    check("recorded pid is the supplied owner pid",
+          owner is not None and owner.get("pid") == str(os.getpid()), str(owner))
+    check("pid_trusted is true", owner is not None and owner.get("pid_trusted") == "true",
+          str(owner))
+
+
+@register("trusted dead owner-pid + FUTURE lease is abandoned -> reclaimable before lease expiry")
+def test_trusted_dead_pid_future_lease_reclaimable(root: Path) -> None:
+    now = datetime.now(timezone.utc)
+    job = make_job_dir(root, "op-trusted-dead")
+    lock = job / ".automation.lock"
+    _write_owner(lock, _owner_body(pid=999999, lease_until=now + timedelta(minutes=60),
+                                   token="trusted-dead", trusted=True))
+    check("trusted dead pid + future lease is_abandoned True",
+          RUN_LOCK_MOD.is_abandoned(RUN_LOCK_MOD.parse_owner(lock)) is True)
+    res = run_lock("reclaim", str(job))
+    check("reclaim exit 0 (crash reclaimed before lease expiry)",
+          res.returncode == 0, res.stdout + res.stderr)
+    check("stdout RECLAIMED old_token=trusted-dead",
+          res.stdout.startswith("RECLAIMED") and "old_token=trusted-dead" in res.stdout,
+          res.stdout)
+
+
+@register("trusted LIVE owner-pid + future lease is NOT abandoned -> reclaim defers")
+def test_trusted_live_pid_protected(root: Path) -> None:
+    now = datetime.now(timezone.utc)
+    job = make_job_dir(root, "op-trusted-live")
+    lock = job / ".automation.lock"
+    _write_owner(lock, _owner_body(pid=os.getpid(), lease_until=now + timedelta(minutes=60),
+                                   token="trusted-live", trusted=True))
+    check("trusted live pid + future lease is_abandoned False",
+          RUN_LOCK_MOD.is_abandoned(RUN_LOCK_MOD.parse_owner(lock)) is False)
+    res = run_lock("reclaim", str(job))
+    check("reclaim on live trusted lock DEFERs (exit 2)", res.returncode == 2, res.stdout)
+    still = RUN_LOCK_MOD.parse_owner(lock)
+    check("live trusted lock left in place",
+          still is not None and still.get("token") == "trusted-live", str(still))
+
+
+@register("UNTRUSTED dead pid + future lease is NOT abandoned (guards the hand-removal mistake)")
+def test_untrusted_dead_pid_future_lease_protected(root: Path) -> None:
+    now = datetime.now(timezone.utc)
+    job = make_job_dir(root, "op-untrusted-dead")
+    lock = job / ".automation.lock"
+    _write_owner(lock, _owner_body(pid=999999, lease_until=now + timedelta(minutes=60),
+                                   token="untrusted-dead", trusted=False))
+    check("untrusted dead pid + future lease is_abandoned False (lease authoritative)",
+          RUN_LOCK_MOD.is_abandoned(RUN_LOCK_MOD.parse_owner(lock)) is False)
+    res = run_lock("reclaim", str(job))
+    check("reclaim DEFERs an untrusted dead-pid lock while lease is valid",
+          res.returncode == 2, res.stdout)
+    still = RUN_LOCK_MOD.parse_owner(lock)
+    check("untrusted lock left in place (not hand-removed)",
+          still is not None and still.get("token") == "untrusted-dead", str(still))
+
+
+@register("trusted dead pid on a DIFFERENT host + future lease is NOT abandoned")
+def test_trusted_dead_pid_other_host_protected(root: Path) -> None:
+    now = datetime.now(timezone.utc)
+    lock = make_job_dir(root, "op-otherhost") / ".automation.lock"
+    _write_owner(lock, _owner_body(pid=999999, lease_until=now + timedelta(minutes=60),
+                                   token="otherhost", trusted=True,
+                                   host="some-other-host.invalid"))
+    check("trusted dead pid on another host is_abandoned False (can't verify liveness)",
+          RUN_LOCK_MOD.is_abandoned(RUN_LOCK_MOD.parse_owner(lock)) is False)
 
 
 def main() -> int:
