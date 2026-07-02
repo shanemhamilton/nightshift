@@ -1061,6 +1061,110 @@ def test_reserved_dirs_not_counted_as_jobs(root: Path) -> None:
           report["summary"]["jobs_total"] == 2, str(report["summary"]))
 
 
+# --- v0.7.3: abandoned-workspace-lock reclaim + reap + health ----------------
+@register("acquire auto-reclaims an ABANDONED workspace lock (dead pid + expired lease)")
+def test_acquire_reclaims_abandoned_workspace(root: Path) -> None:
+    locks_root = root / "wsr-locks"
+    workspace = str(root / "wsr-shared")
+    job = make_job_dir(root, "wsr-job-reclaim")
+    ws_lock = RUN_LOCK_MOD._workspace_lock_dir(locks_root, workspace)
+    craft_owner_file(ws_lock, pid=999999,
+                     lease_until=datetime.now(timezone.utc) - timedelta(minutes=5),
+                     token="dead-ws-token")
+    res = run_lock("acquire", str(job), "--workspace", workspace,
+                   "--locks-root", str(locks_root))
+    check("acquire over abandoned ws exit 0", res.returncode == 0, res.stdout + res.stderr)
+    check("stdout begins ACQUIRED (token parse stays first line)",
+          res.stdout.startswith("ACQUIRED"), res.stdout)
+    check("reclaim note names the old workspace token",
+          "RECLAIMED-WORKSPACE" in res.stdout and "old=dead-ws-token" in res.stdout, res.stdout)
+    owner = RUN_LOCK_MOD.parse_owner(ws_lock)
+    check("workspace lock now held under a fresh token",
+          owner is not None and owner.get("token") != "dead-ws-token", str(owner))
+
+
+@register("acquire still DEFERS on a LIVE workspace lock and rolls back the job lock")
+def test_acquire_defers_live_workspace(root: Path) -> None:
+    locks_root = root / "wsl-locks"
+    workspace = str(root / "wsl-shared")
+    job = make_job_dir(root, "wsl-job")
+    ws_lock = RUN_LOCK_MOD._workspace_lock_dir(locks_root, workspace)
+    craft_owner_file(ws_lock, pid=os.getpid(),
+                     lease_until=datetime.now(timezone.utc) + timedelta(minutes=60),
+                     token="live-ws-token")
+    res = run_lock("acquire", str(job), "--workspace", workspace,
+                   "--locks-root", str(locks_root))
+    check("acquire on live ws exit 2 (DEFER)", res.returncode == 2, res.stdout)
+    check("DEFER mentions workspace contended",
+          "DEFER workspace contended" in res.stdout, res.stdout)
+    still = RUN_LOCK_MOD.parse_owner(ws_lock)
+    check("live workspace lock left in place (not reclaimed)",
+          still is not None and still.get("token") == "live-ws-token", str(still))
+    check("job lock rolled back (not left behind)",
+          not (job / ".automation.lock").exists())
+
+
+@register("reap removes abandoned workspace locks and leaves live ones untouched")
+def test_reap_workspace_locks(root: Path) -> None:
+    locks_root = root / "reap-locks"
+    dead_lock = RUN_LOCK_MOD._workspace_lock_dir(locks_root, str(root / "reap-dead"))
+    live_lock = RUN_LOCK_MOD._workspace_lock_dir(locks_root, str(root / "reap-live"))
+    craft_owner_file(dead_lock, pid=999999,
+                     lease_until=datetime.now(timezone.utc) - timedelta(minutes=5),
+                     token="dead-reap")
+    craft_owner_file(live_lock, pid=os.getpid(),
+                     lease_until=datetime.now(timezone.utc) + timedelta(minutes=60),
+                     token="live-reap")
+    res = run_lock("reap", "--locks-root", str(locks_root))
+    check("reap exit 0", res.returncode == 0, res.stdout + res.stderr)
+    check("reap removed the abandoned lock", not dead_lock.exists(), res.stdout)
+    check("reap reported the reaped lock",
+          "REAPED" in res.stdout and "dead-reap" in res.stdout, res.stdout)
+    check("reap left the live lock in place", live_lock.is_dir(), res.stdout)
+
+
+@register("reclaim --workspace takes over an abandoned job lock AND abandoned workspace lock")
+def test_reclaim_with_workspace(root: Path) -> None:
+    locks_root = root / "rcw-locks"
+    workspace = str(root / "rcw-shared")
+    job = make_job_dir(root, "rcw-job")
+    job_lock = job / ".automation.lock"
+    past = datetime.now(timezone.utc) - timedelta(minutes=5)
+    craft_owner_file(job_lock, pid=999999, lease_until=past, token="dead-job")
+    ws_lock = RUN_LOCK_MOD._workspace_lock_dir(locks_root, workspace)
+    craft_owner_file(ws_lock, pid=999999, lease_until=past, token="dead-ws2")
+    res = run_lock("reclaim", str(job), "--workspace", workspace,
+                   "--locks-root", str(locks_root))
+    check("reclaim --workspace exit 0", res.returncode == 0, res.stdout + res.stderr)
+    check("job lock reclaimed", "RECLAIMED old_token=dead-job" in res.stdout, res.stdout)
+    check("workspace lock reclaimed",
+          "RECLAIMED-WORKSPACE" in res.stdout and "old=dead-ws2" in res.stdout, res.stdout)
+    ws_owner = RUN_LOCK_MOD.parse_owner(ws_lock)
+    check("workspace now held under a fresh token",
+          ws_owner is not None and ws_owner.get("token") != "dead-ws2", str(ws_owner))
+
+
+@register("fleet_health flags a stale (abandoned) workspace lock and not a live one")
+def test_fleet_health_workspace_lock_stale(root: Path) -> None:
+    home = root / "wsl-health-home"
+    ws_root = home / ".codex" / "automations" / ".workspace-locks"
+    craft_owner_file(ws_root / "documents-foo.lock", pid=999999,
+                     lease_until=datetime.now(timezone.utc) - timedelta(minutes=5),
+                     token="stale-ws")
+    craft_owner_file(ws_root / "documents-bar.lock", pid=os.getpid(),
+                     lease_until=datetime.now(timezone.utc) + timedelta(minutes=60),
+                     token="live-ws")
+    rc, data = run_fleet_health_json(home)
+    stale_names = {w["lock"] for w in data.get("workspace_locks", [])}
+    check("stale workspace lock reported", "documents-foo.lock" in stale_names, str(data))
+    check("live workspace lock NOT reported", "documents-bar.lock" not in stale_names, str(data))
+    check("summary.stale_workspace_locks == 1",
+          data["summary"].get("stale_workspace_locks") == 1, str(data["summary"]))
+    check("exit nonzero when a stale workspace lock exists", rc == 1, str(data))
+    check("WORKSPACE-LOCK-STALE in flag_counts",
+          "WORKSPACE-LOCK-STALE" in data["summary"]["flag_counts"], str(data["summary"]))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

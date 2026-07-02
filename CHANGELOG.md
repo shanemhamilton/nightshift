@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] — 2026-07-02
+
+Workspace-lock reclaim, driven by an audit of the overnight Codex fleet: crashed/timed-out
+runs were leaking per-workspace directory locks that nothing ever reclaimed, so a dead
+owner's workspace lock blocked every later run on that checkout until its 2h lease expired
+(and often past it, since acquire never consulted the lease for workspace locks). This
+caused several producers/integrators to DEFER overnight.
+
+### Added
+- `run_lock.py reap` — removes provably-abandoned (dead pid **and** expired lease) workspace
+  locks under `<locks-root>/.workspace-locks/`, never touching a live or unexpired-lease
+  lock. Operational cleanup for leaked locks; exit 0 always.
+- `run_lock.py reclaim --workspace <ws>` — a reclaim that takes over the job lock now also
+  takes over abandoned workspace locks it names (a run inheriting a crashed predecessor's
+  holds), under the same dead-pid-and-expired-lease + read-back-confirm invariant.
+- `fleet_health.py` **WORKSPACE-LOCK-STALE** check — scans each agent's
+  `.workspace-locks/` and reports (and, via exit code, fails on) abandoned locks, using the
+  same `is_abandoned` invariant `reap` acts on. New `workspace_locks` list and
+  `stale_workspace_locks` count in the result.
+
+### Fixed
+- `run_lock.py acquire` now transparently reclaims a contended workspace lock **only** when
+  its holder is provably abandoned (dead pid and expired lease), with read-back confirmation;
+  a live or unexpired-lease workspace lock still DEFERS. This stops a leaked workspace lock
+  from blocking every future run on that checkout. Job-lock semantics are unchanged (acquire
+  still defers; explicit `reclaim` remains the logged takeover path). Reclaim internals for
+  the job lock and workspace locks are unified behind one read-back-confirmed helper.
+
 ## [0.7.2] — 2026-07-01
 
 ### Fixed

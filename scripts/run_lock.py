@@ -10,7 +10,12 @@ FIXED-format `owner` file INSIDE that directory, so every agent that acquires
 a lock writes the same shape instead of improvising (the live fleet today has
 inconsistent `token=` vs `run_token=` owner files because agents free-form it).
 
-Subcommands: acquire, status, release, reclaim, extend. See --help on each.
+Subcommands: acquire, status, release, reclaim, reap, extend. See --help on each.
+
+`acquire` transparently reclaims a workspace lock whose holder is provably
+abandoned (dead pid AND expired lease); a live/unexpired workspace lock still
+DEFERS. `reap` removes abandoned workspace locks under a locks-root without
+holding them (operational cleanup for leaked locks).
 
 Exit codes:
   0  success
@@ -236,20 +241,36 @@ def cmd_acquire(args: argparse.Namespace) -> int:
 
     locks_root = Path(args.locks_root).expanduser()
     acquired_workspaces: list[Path] = []
+    reclaimed_notes: list[tuple[str, str]] = []
     for workspace in args.workspace or []:
         ws_lock = _workspace_lock_dir(locks_root, workspace)
         ws_lock.parent.mkdir(parents=True, exist_ok=True)
         ws_owner = _acquire_single(ws_lock, args.lease_minutes)
         if ws_owner is None:
-            _rollback_acquire(job_lock, job_owner["token"], acquired_workspaces)
+            # Contended: transparently reclaim ONLY if the holder is provably
+            # abandoned (dead pid AND expired lease), with read-back confirm.
+            # A live or unexpired-lease workspace lock still DEFERS. This stops
+            # a crashed run's leaked workspace lock from blocking every future
+            # run on that checkout until its lease naturally expires.
             existing = parse_owner(ws_lock)
-            print(f"DEFER workspace contended: {workspace} "
-                  f"held by {existing.get('token') if existing else '<unknown>'} "
-                  f"until {existing.get('lease_until') if existing else '<unknown>'}")
-            return EXIT_DEFER
+            if is_abandoned(existing):
+                ws_owner = _reclaim_lock_dir(ws_lock, args.lease_minutes)
+                if ws_owner is not None:
+                    reclaimed_notes.append(
+                        (workspace,
+                         existing.get("token", "<unknown>") if existing else "<unknown>"))
+            if ws_owner is None:
+                _rollback_acquire(job_lock, job_owner["token"], acquired_workspaces)
+                existing = parse_owner(ws_lock)
+                print(f"DEFER workspace contended: {workspace} "
+                      f"held by {existing.get('token') if existing else '<unknown>'} "
+                      f"until {existing.get('lease_until') if existing else '<unknown>'}")
+                return EXIT_DEFER
         acquired_workspaces.append(ws_lock)
 
     print(f"ACQUIRED token={job_owner['token']} lease_until={job_owner['lease_until']}")
+    for workspace, old_token in reclaimed_notes:
+        print(f"RECLAIMED-WORKSPACE {workspace} old={old_token}")
     return 0
 
 
@@ -274,6 +295,22 @@ def _rmdir_lock(lock_dir: Path) -> None:
     lock_dir.rmdir()
 
 
+def _reclaim_lock_dir(lock_dir: Path, lease_minutes: int) -> dict | None:
+    """Remove a lock dir and atomically re-acquire it, reading back to confirm
+    we hold OUR token. Returns the new owner on success, else None (a racing run
+    beat us to it). Callers MUST have already confirmed is_abandoned(owner) — this
+    is the shared reclaim core for both the job lock and abandoned workspace locks,
+    preserving the dead-pid-AND-expired-lease + read-back-confirm invariant."""
+    _rmdir_lock(lock_dir)
+    new_owner = _acquire_single(lock_dir, lease_minutes)
+    if new_owner is None:
+        return None
+    confirm = parse_owner(lock_dir)
+    if confirm is None or confirm.get("token") != new_owner["token"]:
+        return None
+    return new_owner
+
+
 def cmd_release(args: argparse.Namespace) -> int:
     job_dir = Path(args.job_dir)
     job_lock = _job_lock_dir(job_dir)
@@ -295,31 +332,85 @@ def cmd_release(args: argparse.Namespace) -> int:
 def cmd_reclaim(args: argparse.Namespace) -> int:
     job_dir = Path(args.job_dir)
     job_lock = _job_lock_dir(job_dir)
-    owner = parse_owner(job_lock)
 
     if not job_lock.is_dir():
         print("DEFER nothing to reclaim (no lock present)")
         return EXIT_DEFER
+    owner = parse_owner(job_lock)
     if not is_abandoned(owner):
         print(_defer_line(owner))
         return EXIT_DEFER
 
     old_token = owner.get("token", "<unknown>") if owner else "<unknown>"
-    _rmdir_lock(job_lock)
-    new_owner = _acquire_single(job_lock, DEFAULT_LEASE_MINUTES)
+    new_owner = _reclaim_lock_dir(job_lock, DEFAULT_LEASE_MINUTES)
     if new_owner is None:
         # Another run beat us to it during the reclaim window.
-        foreign = parse_owner(job_lock)
-        print(_defer_line(foreign))
-        return EXIT_DEFER
-
-    # Read back and confirm it holds OUR token (guards a same-window race).
-    confirm = parse_owner(job_lock)
-    if confirm is None or confirm.get("token") != new_owner["token"]:
-        print(_defer_line(confirm))
+        print(_defer_line(parse_owner(job_lock)))
         return EXIT_DEFER
 
     print(f"RECLAIMED old_token={old_token} new_token={new_owner['token']}")
+
+    # Optionally take over abandoned workspace locks this run needs, so a run
+    # reclaiming a crashed predecessor also inherits its (abandoned) workspace
+    # holds instead of tripping over them on the next acquire.
+    locks_root = Path(args.locks_root).expanduser()
+    for workspace in getattr(args, "workspace", None) or []:
+        ws_lock = _workspace_lock_dir(locks_root, workspace)
+        if not ws_lock.is_dir():
+            continue
+        ws_owner = parse_owner(ws_lock)
+        if not is_abandoned(ws_owner):
+            print(f"DEFER-WORKSPACE {workspace} still held by "
+                  f"{ws_owner.get('token') if ws_owner else '<unknown>'}")
+            continue
+        reclaimed = _reclaim_lock_dir(ws_lock, DEFAULT_LEASE_MINUTES)
+        if reclaimed is None:
+            print(f"DEFER-WORKSPACE {workspace} lost reclaim race")
+        else:
+            print(f"RECLAIMED-WORKSPACE {workspace} "
+                  f"old={ws_owner.get('token', '<unknown>') if ws_owner else '<unknown>'}")
+    return 0
+
+
+def _workspace_locks_root(locks_root: Path) -> Path:
+    return locks_root / WORKSPACE_LOCKS_SUBDIR
+
+
+def cmd_reap(args: argparse.Namespace) -> int:
+    """Remove every provably-abandoned (dead pid AND expired lease) workspace
+    lock under <locks-root>/.workspace-locks/. A live or unexpired-lease lock is
+    never touched. Prints one line per reaped lock; exit 0 always (a cleanup,
+    not a gate). This is the operational cleanup for leaked workspace locks —
+    reclaim takes over and HOLDS a lock, reap just removes abandoned ones."""
+    ws_root = _workspace_locks_root(Path(args.locks_root).expanduser())
+    if not ws_root.is_dir():
+        print("REAP nothing (no .workspace-locks dir)")
+        return 0
+    reaped = 0
+    try:
+        entries = sorted(ws_root.iterdir())
+    except OSError as exc:
+        print(f"REAP error: {exc}")
+        return 0
+    for lock_dir in entries:
+        if not lock_dir.is_dir() or not lock_dir.name.endswith(".lock"):
+            continue
+        owner = parse_owner(lock_dir)
+        if not is_abandoned(owner):
+            continue
+        try:
+            _rmdir_lock(lock_dir)
+        except OSError as exc:
+            print(f"SKIP {lock_dir.name}: {exc}")
+            continue
+        token = owner.get("token", "<unknown>") if owner else "<unknown>"
+        pid = owner.get("pid", "<unknown>") if owner else "<unknown>"
+        print(f"REAPED {lock_dir.name} old_token={token} pid={pid}")
+        reaped += 1
+    if reaped == 0:
+        print("REAP nothing (no abandoned workspace locks)")
+    else:
+        print(f"REAP done: {reaped} abandoned workspace lock(s) removed")
     return 0
 
 
@@ -387,9 +478,19 @@ def main(argv: list[str]) -> int:
     r.add_argument("--token", required=True, help="owner token; must match to release")
     r.set_defaults(func=cmd_release)
 
-    rc = sub.add_parser("reclaim", help="reclaim a provably-abandoned job lock")
-    _add_common_lock_args(rc)
+    rc = sub.add_parser("reclaim",
+                         help="reclaim a provably-abandoned job lock (+ optional "
+                              "abandoned workspace locks)")
+    _add_common_lock_args(rc, with_workspace=True)
     rc.set_defaults(func=cmd_reclaim)
+
+    rp = sub.add_parser("reap",
+                         help="remove abandoned (dead-pid + expired-lease) "
+                              "workspace locks under --locks-root")
+    rp.add_argument("--locks-root", default="~/.codex/automations",
+                     help="root whose .workspace-locks/ is swept "
+                          "(default: ~/.codex/automations)")
+    rp.set_defaults(func=cmd_reap)
 
     e = sub.add_parser("extend", help="extend the lease on a held job lock")
     _add_common_lock_args(e)
