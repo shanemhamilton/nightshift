@@ -63,6 +63,38 @@ def make_job(autos: Path, job_id: str, body: str) -> Path:
     return f
 
 
+def make_codex_job(autos: Path, job_id: str, body: str) -> Path:
+    f = make_job(autos, job_id, body)
+    (f.parent / "automation.toml").write_text(
+        "version = 1\n"
+        f'id = "{job_id}"\n'
+        'kind = "cron"\n'
+        f'name = "{job_id}"\n'
+        'prompt = "do the thing"\n'
+        'status = "ACTIVE"\n'
+        'rrule = "FREQ=DAILY;BYHOUR=3;BYMINUTE=0"\n'
+        'cwds = ["/tmp"]\n',
+        encoding="utf-8",
+    )
+    return f
+
+
+def write_digest_run(job_dir: Path, *, when: _dt.datetime,
+                     merged_shas: list[str] | None = None) -> None:
+    runs_dir = job_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    record = AD.FR.state_schema.blank_record()
+    record["when"] = when.isoformat()
+    record["outcome"] = "success"
+    record["units_completed"] = 1
+    record["stop_reason"] = "queue-drained"
+    record["failure_class"] = "none"
+    record["merged_shas"] = merged_shas or []
+    rendered = AD.FR.state_schema.render_frontmatter(record)
+    path = runs_dir / (when.strftime("%Y%m%dT%H%M%SZ") + ".md")
+    path.write_text(rendered, encoding="utf-8")
+
+
 STRUCTURED_ITEM = """## Delete the stale feature branch after merge
 - risk: low
 - suggested_default: delete it
@@ -304,6 +336,69 @@ def test_project_fallback_full_job_id(root: Path) -> None:
           '"project": "code-security"' in out, out)
 
 
+def test_write_refreshes_fleet_report_summary(root: Path) -> None:
+    """A written morning digest should not copy a stale FLEET-REPORT headline."""
+    home = root / "fleet-home"
+    codex_home = home / ".codex"
+    autos = codex_home / "automations"
+    today = _dt.date.today()
+    fseen = (today - _dt.timedelta(days=1)).isoformat()
+    job_path = make_codex_job(autos, "demo-app-repo-hygiene",
+                              STRUCTURED_ITEM.format(date=fseen))
+    write_digest_run(
+        job_path.parent,
+        when=_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=1),
+        merged_shas=["abc123"],
+    )
+    codex_home.mkdir(parents=True, exist_ok=True)
+    (codex_home / "FLEET-REPORT.md").write_text(
+        "# Fleet report - stale\n\n28 jobs, 0 runs (7d), 0 merges (7d)\n",
+        encoding="utf-8",
+    )
+
+    rc, out = run_main(["--write", "--codex-home", str(codex_home)])
+    check("fleet refresh: --write exits 0", rc == 0, out)
+    check("fleet refresh: digest stdout has fresh headline",
+          "Fleet: 1 jobs, 1 runs (7d), 1 merges (7d)" in out, out)
+    digest_text = (codex_home / "DAILY-APPROVALS.md").read_text(encoding="utf-8")
+    check("fleet refresh: written digest has fresh headline",
+          "Fleet: 1 jobs, 1 runs (7d), 1 merges (7d)" in digest_text,
+          digest_text)
+    report_text = (codex_home / "FLEET-REPORT.md").read_text(encoding="utf-8")
+    check("fleet refresh: FLEET-REPORT.md was refreshed",
+          "1 jobs, 1 runs (7d), 1 merges (7d)" in report_text and
+          "28 jobs, 0 runs" not in report_text,
+          report_text)
+
+
+def test_write_skips_fleet_refresh_when_home_unmappable(root: Path) -> None:
+    """A --codex-home that isn't literally named `.codex` has no safe inverse
+    mapping back to a user home, so --write must NOT attempt a fleet-report
+    refresh: any existing FLEET-REPORT.md is left byte-for-byte as-is, and no
+    stray `.codex` dir is created under it (which a wrong fallback path would
+    produce, since fleet_report._write_report always appends `.codex` itself)."""
+    codex_home = root / "custom-home"  # deliberately NOT named ".codex"
+    autos = codex_home / "automations"
+    today = _dt.date.today()
+    fseen = (today - _dt.timedelta(days=1)).isoformat()
+    make_job(autos, "demo-app-repo-hygiene", STRUCTURED_ITEM.format(date=fseen))
+
+    codex_home.mkdir(parents=True, exist_ok=True)
+    stale_report = "# Fleet report - stale\n\n28 jobs, 0 runs (7d), 0 merges (7d)\n"
+    (codex_home / "FLEET-REPORT.md").write_text(stale_report, encoding="utf-8")
+
+    rc, out = run_main(["--write", "--codex-home", str(codex_home)])
+    check("unmappable home: --write exits 0", rc == 0, out)
+    check("unmappable home: digest stdout keeps the pre-existing (stale) headline",
+          "Fleet: 28 jobs, 0 runs (7d), 0 merges (7d)" in out, out)
+
+    report_text = (codex_home / "FLEET-REPORT.md").read_text(encoding="utf-8")
+    check("unmappable home: FLEET-REPORT.md left byte-for-byte untouched",
+          report_text == stale_report, report_text)
+    check("unmappable home: no stray nested .codex dir was created",
+          not (codex_home / ".codex").exists())
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -315,6 +410,8 @@ def main() -> int:
         test_nonexistent_codex_home()
         test_project_from_manifest(root)
         test_project_fallback_full_job_id(root)
+        test_write_refreshes_fleet_report_summary(root)
+        test_write_skips_fleet_refresh_when_home_unmappable(root)
 
     print(f"\n{PASSED} passed, {FAILED} failed")
     return 1 if FAILED else 0

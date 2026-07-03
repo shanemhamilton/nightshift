@@ -43,10 +43,10 @@ Canonical shape is a `---`-delimited front-matter block, then free prose notes. 
 ```markdown
 ---
 when: <ISO timestamp>
-outcome: success | no-op | partial | failed
+outcome: success | no-op | deferred | partial | failed
 units_completed: <int>              # bounded units finished this run (continuation loop)
-stop_reason: <budget | queue-drained | repeated-failure | approval-boundary | no-op>
-failure_class: <none | transient | config | baseline | blocked | needs-human>
+stop_reason: <budget | queue-drained | lock-held | repeated-failure | approval-boundary | no-op>
+failure_class: <none | transient | config | baseline | blocked-by-workspace-lock | blocked | needs-human>
 runtime_s: <int>
 merged_shas: [<sha>, <sha>]
 branches: [<branch>]
@@ -56,6 +56,11 @@ tracker_ids: [<id>]
 ```
 
 Field list (`state_schema.SCHEMA_FIELDS`): `when`, `outcome`, `units_completed` (int), `stop_reason`, `failure_class`, `runtime_s` (int), `merged_shas` (list), `branches` (list), `tracker_ids` (list).
+
+`run_ledger.py` treats `success`/`no-op` as success counter events,
+`deferred` and lock/backpressure failure classes as neutral counter events, and
+other outcomes as failures. Neutral events still write `last-run.md` and
+`runs/<timestamp>.md`; they just do not advance the consecutive-failure counter.
 
 Older shapes the parser also reads (never write these, only read):
 - **template** — the earlier `SIDECARS["last-run.md"]` bullet form: `# Last run` header then `- key: value` bullets (e.g. `- outcome: success`, `- rollback: n/a`). Recognized fields map onto the same names; unknown bullets (like `rollback`) are ignored; `notes:` bullets become prose.

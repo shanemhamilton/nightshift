@@ -19,7 +19,11 @@ Per job, computes over the 30d window (unless noted):
   - units_30d             sum of units_completed over the 30d window
   - merges_30d            sum of len(merged_shas) over the 30d window
   - blocked_ratio_7d      fraction of RECENT-7d runs whose outcome/failure_class
-                          indicates blocked/failed (see BLOCKED_SET below)
+                          indicates blocked/failed (see _is_blocked below).
+                          Neutral events — outcome=deferred, or a lock/backpressure
+                          failure_class per run_ledger.NEUTRAL_OUTCOMES /
+                          NEUTRAL_FAILURE_CLASSES — are never blocked, matching
+                          run_ledger.py's own counter treatment.
   - mean_runtime_s        mean of runtime_s over 30d runs that have a runtime_s
   - top_failure_class     most common non-none failure_class over 30d runs
 
@@ -67,6 +71,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import agent_adapters  # noqa: E402
+import run_ledger  # noqa: E402
 import state_schema  # noqa: E402
 
 RECENT_WINDOW_DAYS = 7
@@ -105,10 +110,17 @@ def _parse_iso(s: str) -> datetime | None:
 
 def _is_blocked(record: dict) -> bool:
     """BLOCKED set: any outcome not in OK_OUTCOMES, OR failure_class not in
-    OK_FAILURE_CLASSES."""
+    OK_FAILURE_CLASSES — EXCEPT neutral events (lock/backpressure deferrals,
+    per run_ledger.NEUTRAL_OUTCOMES / NEUTRAL_FAILURE_CLASSES), which never
+    count as blocked. Mirrors run_ledger.py's own counter treatment so a job's
+    fleet-report ratio/flags do not diverge from its escalation behavior —
+    routine concurrency contention should not read as "this job is failing"
+    in either place."""
     outcome = (record.get("outcome") or "").strip().lower()
     failure_class = record.get("failure_class")
     failure_class_norm = failure_class.strip().lower() if isinstance(failure_class, str) else failure_class
+    if outcome in run_ledger.NEUTRAL_OUTCOMES or failure_class_norm in run_ledger.NEUTRAL_FAILURE_CLASSES:
+        return False
     outcome_ok = outcome in OK_OUTCOMES
     failure_ok = failure_class_norm in OK_FAILURE_CLASSES
     return not (outcome_ok and failure_ok)

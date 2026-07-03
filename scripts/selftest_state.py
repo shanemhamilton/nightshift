@@ -593,6 +593,93 @@ def test_run_ledger_same_second_no_overwrite(root: Path) -> None:
         check(f"run entry parses without raising: {entry.name}", parsed is not None, str(entry))
 
 
+@register("run_ledger: blank last_success counters do not absorb the end marker")
+def test_run_ledger_blank_last_success_counter_repair(root: Path) -> None:
+    job_dir = make_job_dir(root, "ledger-blank-last-success")
+    (job_dir / "memory.md").write_text(
+        "preface\n"
+        "<!-- ao:counters -->\n"
+        "consecutive_failures: 2\n"
+        "last_success:\n"
+        "<!-- /ao:counters -->\n"
+        "<!-- /ao:counters -->\n"
+        "tail\n",
+        encoding="utf-8",
+    )
+
+    closed = run_ledger(
+        "close", str(job_dir),
+        "--outcome", "failed", "--units", "0",
+        "--stop-reason", "test-failure", "--failure-class", "test-failure",
+        "--threshold", "9",
+    )
+    check("blank-last-success close exits 0", closed.returncode == 0,
+          closed.stdout + closed.stderr)
+
+    memory_text = (job_dir / "memory.md").read_text(encoding="utf-8")
+    check("blank last_success is not parsed as the closing marker",
+          "last_success: <!-- /ao:counters -->" not in memory_text, memory_text)
+    check("orphan closing counter marker was removed",
+          memory_text.count("<!-- /ao:counters -->") == 1, memory_text)
+    check("failure count incremented from 2 to 3",
+          "consecutive_failures: 3" in memory_text, memory_text)
+
+
+@register("run_ledger: lock/backpressure deferrals are neutral counter events")
+def test_run_ledger_neutral_deferral_counter(root: Path) -> None:
+    job_dir = make_job_dir(root, "ledger-neutral-deferral")
+
+    success = run_ledger(
+        "close", str(job_dir),
+        "--outcome", "success", "--units", "1",
+        "--stop-reason", "queue-drained", "--failure-class", "none",
+    )
+    check("neutral precondition success exits 0", success.returncode == 0,
+          success.stdout + success.stderr)
+    before_text = (job_dir / "memory.md").read_text(encoding="utf-8")
+    last_success_match = re.search(r"last_success:[ \t]*(\S+)", before_text)
+    last_success = last_success_match.group(1) if last_success_match else ""
+    check("neutral precondition captured last_success", last_success != "", before_text)
+
+    deferred = run_ledger(
+        "close", str(job_dir),
+        "--outcome", "deferred", "--units", "0",
+        "--stop-reason", "lock-held", "--failure-class", "blocked-by-workspace-lock",
+    )
+    check("lock deferral exits 0", deferred.returncode == 0,
+          deferred.stdout + deferred.stderr)
+    check("lock deferral reports counter=neutral",
+          "counter=neutral" in deferred.stdout, deferred.stdout)
+    after_deferred = (job_dir / "memory.md").read_text(encoding="utf-8")
+    check("lock deferral keeps consecutive_failures at 0",
+          "consecutive_failures: 0" in after_deferred, after_deferred)
+    check("lock deferral preserves last_success",
+          f"last_success: {last_success}" in after_deferred, after_deferred)
+
+    failed = run_ledger(
+        "close", str(job_dir),
+        "--outcome", "failed", "--units", "0",
+        "--stop-reason", "test-failure", "--failure-class", "test-failure",
+        "--threshold", "9",
+    )
+    check("product failure exits 0 under high threshold", failed.returncode == 0,
+          failed.stdout + failed.stderr)
+
+    deferred_again = run_ledger(
+        "close", str(job_dir),
+        "--outcome", "blocked", "--units", "0",
+        "--stop-reason", "workspace-lock-held",
+        "--failure-class", "blocked-by-concurrency-lock",
+    )
+    check("failure-class lock deferral exits 0", deferred_again.returncode == 0,
+          deferred_again.stdout + deferred_again.stderr)
+    check("failure-class lock deferral reports neutral",
+          "counter=neutral" in deferred_again.stdout, deferred_again.stdout)
+    final_text = (job_dir / "memory.md").read_text(encoding="utf-8")
+    check("neutral deferral preserves existing failure count",
+          "consecutive_failures: 1" in final_text, final_text)
+
+
 # --- fleet_health.py fixtures -------------------------------------------------
 def _fh_write_toml(job_dir: Path, *, job_id: str, status: str = "ACTIVE",
                     rrule: str = "FREQ=DAILY;BYHOUR=3;BYMINUTE=0") -> None:
@@ -869,6 +956,46 @@ def test_fleet_report_blocked_ratio(root: Path) -> None:
     check("job-blocked-mix present", job_data is not None, str(jobs_by_id))
     check("blocked_ratio_7d == 0.5 (2 blocked of 4)",
           job_data is not None and job_data["blocked_ratio_7d"] == 0.5, str(job_data))
+
+
+@register("fleet_report: neutral lock/backpressure deferrals do not count as "
+          "blocked (blocked_ratio_7d and blocked-rising both stay clean)")
+def test_fleet_report_neutral_deferrals_not_blocked(root: Path) -> None:
+    home = root / "fr-neutral-deferrals"
+    job = home / ".codex" / "automations" / "job-neutral-deferrals"
+    _fh_write_toml(job, job_id="job-neutral-deferrals")
+    runs = job / "runs"
+
+    # PRIOR-7d: two clean successes (blocked_ratio 0) — a real baseline so
+    # blocked-rising exercises the multiplicative branch, not the
+    # no-prior-history "brand-new pattern" branch.
+    _fr_run_entry(runs, when=_FR_NOW_DT - timedelta(days=8), outcome="success",
+                  failure_class="none", suffix="-p1")
+    _fr_run_entry(runs, when=_FR_NOW_DT - timedelta(days=10), outcome="success",
+                  failure_class="none", suffix="-p2")
+
+    # RECENT-7d: one success plus three neutral lock/backpressure events.
+    # Pre-fix, these three counted as "blocked" (0.75 ratio, false blocked-rising).
+    _fr_run_entry(runs, when=_FR_NOW_DT - timedelta(days=1), outcome="success",
+                  failure_class="none", suffix="-r1")
+    _fr_run_entry(runs, when=_FR_NOW_DT - timedelta(days=2), outcome="deferred",
+                  failure_class="none", suffix="-r2")
+    _fr_run_entry(runs, when=_FR_NOW_DT - timedelta(days=3), outcome="blocked",
+                  failure_class="blocked-by-workspace-lock", suffix="-r3")
+    _fr_run_entry(runs, when=_FR_NOW_DT - timedelta(days=4), outcome="blocked",
+                  failure_class="backpressure", suffix="-r4")
+
+    rc, data = run_fleet_report_json(home)
+    check("fleet_report exit 0", rc == 0, str(data))
+    jobs_by_id = {j["id"]: j for j in data["jobs"]}
+    job_data = jobs_by_id.get("job-neutral-deferrals")
+    check("job-neutral-deferrals present", job_data is not None, str(jobs_by_id))
+    check("blocked_ratio_7d == 0.0 (outcome=deferred and lock/backpressure "
+          "failure_class are neutral, not blocked)",
+          job_data is not None and job_data["blocked_ratio_7d"] == 0.0, str(job_data))
+    check("blocked-rising does not fire on neutral lock contention",
+          job_data is not None and "blocked-rising" not in job_data["flags"],
+          str(job_data))
 
 
 @register("fleet_report: a clean job (all success, non-zero units) has an empty flags list")
