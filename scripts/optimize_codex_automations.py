@@ -1057,7 +1057,7 @@ def _cross_suite_checks(suites: list[tuple[Path, dict, list[dict]]]) -> tuple[li
                     warnings.append(
                         f"same-time collision risk on workspace '{ws}': "
                         f"'{jid_a}' ({src_a}) and '{jid_b}' ({src_b}) both scheduled "
-                        f"at {ha:02d}:{mb:02d}")
+                        f"at {ha:02d}:{ma:02d}")
 
     return errors, warnings
 

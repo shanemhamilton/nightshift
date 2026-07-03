@@ -89,6 +89,15 @@ def integrator_id(jobs: list[dict]) -> str | None:
     return j.get("id") if j else None
 
 
+def _auto_assign_integrator(job: dict, jobs: list[dict]) -> None:
+    """A producer hands off to the suite's integrator (fleet rule 3). Sets
+    hands_off_to only when the suite actually has an integrator; callers own
+    the guard for *when* to (re)assign it."""
+    integ = integrator_id(jobs)
+    if integ:
+        job["hands_off_to"] = integ
+
+
 # --- materialize across agents ----------------------------------------------
 def targets(agent: str) -> list[str]:
     return ALL_AGENTS if agent == "all" else [agent]
@@ -214,9 +223,7 @@ def cmd_add(args) -> int:
         print(f"Job id '{cand['id']}' already exists in the suite.")
         return 1
     if cand.get("phase") == "producer":
-        integ = integrator_id(jobs)
-        if integ:
-            cand["hands_off_to"] = integ
+        _auto_assign_integrator(cand, jobs)
     cand.setdefault("params", {}).update(parse_params(args.param))
     jobs.append(cand)
     if validate(suite, jobs) != 0:
@@ -326,12 +333,22 @@ def cmd_remove(args) -> int:
     return 0
 
 
-def _resolve_adopt_suite_path(args) -> Path:
+def _resolve_adopt_suite_path(args) -> Path | None:
     """--suite as a literal existing file path wins; else treat it as a project
-    slug and resolve to the suites/ manifest path for that slug."""
+    slug and resolve to the suites/ manifest path for that slug.
+
+    A bare slug (no path separators, no .toml suffix) that doesn't exist yet is
+    legitimate — cmd_adopt starts a fresh manifest for it. But a string that
+    looks like a PATH (contains '/' or os.sep, or ends in .toml) and doesn't
+    resolve to an existing file is almost certainly a typo, not a slug; return
+    None so the caller can fail clearly instead of silently reinterpreting it
+    as a project slug and building a nonsensical manifest filename."""
     candidate = Path(args.suite).expanduser()
     if candidate.is_file():
         return candidate
+    looks_like_path = "/" in args.suite or os.sep in args.suite or args.suite.endswith(".toml")
+    if looks_like_path:
+        return None
     home = OPT.codex_home(args.home_override)
     return OPT.suite_manifest_path(home, args.suite)
 
@@ -356,6 +373,9 @@ def cmd_adopt(args) -> int:
     schedule = MAT.rrule_to_cron(data.get("rrule", ""))
 
     suite_path = _resolve_adopt_suite_path(args)
+    if suite_path is None:
+        print(f"No such suite manifest at {args.suite!r}.")
+        return 2
     if suite_path.is_file():
         suite, jobs = load_suite(suite_path)
     else:
@@ -386,9 +406,7 @@ def cmd_adopt(args) -> int:
     # as cmd_add. Only set it when the target suite already has an integrator
     # and no explicit handoff was drafted.
     if job.get("phase") == "producer" and "hands_off_to" not in job:
-        integ = integrator_id(jobs)
-        if integ:
-            job["hands_off_to"] = integ
+        _auto_assign_integrator(job, jobs)
 
     candidate_jobs = jobs + [job]
     if validate(suite, candidate_jobs) != 0:
