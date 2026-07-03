@@ -6,7 +6,8 @@ low-cognitive-load morning inbox (pattern P9's deterministic engine).
 READ-ONLY over the fleet by default: it scans each agent's automations (via
 agent_adapters), parses every `human-approval.md`, dedupes, ranks by age, and
 buckets items into "safe to batch-approve" vs "needs judgment". The default
-(no subcommand) invocation NEVER mutates a project's queue.
+(no subcommand) invocation NEVER mutates a project's queue. `--write` also
+refreshes the fleet summary when it can map --codex-home back to a user home.
 
 The `resolve` subcommand is the one exception: it reads an OPERATOR-EDITED
 DAILY-APPROVALS.md (checked boxes / decision notes) and writes those decisions
@@ -54,6 +55,13 @@ _OPT_PATH = Path(__file__).resolve().parent / "optimize_codex_automations.py"
 _opt_spec = importlib.util.spec_from_file_location("ao_optimize", _OPT_PATH)
 OPT = importlib.util.module_from_spec(_opt_spec)
 _opt_spec.loader.exec_module(OPT)  # type: ignore
+
+# Best-effort fleet headline refresh for --write. Kept as a by-path import so
+# the digest can run from any cwd, just like the adapter/optimizer imports above.
+_FR_PATH = Path(__file__).resolve().parent / "fleet_report.py"
+_fr_spec = importlib.util.spec_from_file_location("ao_fleet_report", _FR_PATH)
+FR = importlib.util.module_from_spec(_fr_spec)
+_fr_spec.loader.exec_module(FR)  # type: ignore
 
 try:
     import tomllib  # Python 3.11+
@@ -341,12 +349,41 @@ def _fmt_item(it: dict, today: _dt.date) -> str:
     return "\n".join(lines)
 
 
-def _fleet_summary_line(codex_home: str | None) -> str | None:
+def _fleet_report_home(codex_home: str | None) -> Path | None:
+    """Home dir for fleet_report.py, or None when --codex-home is custom.
+
+    fleet_report.py scans `<home>/.codex/automations`. If --codex-home is an
+    arbitrary temp/custom directory that is not literally named `.codex`, there
+    is no safe inverse mapping to `<home>`, so the digest only reads any existing
+    FLEET-REPORT.md instead of guessing.
+    """
+    if codex_home:
+        home = Path(codex_home).expanduser()
+        return home.parent if home.name == ".codex" else None
+    env_home = os.environ.get("CODEX_HOME")
+    if env_home:
+        home = Path(env_home).expanduser()
+        return home.parent if home.name == ".codex" else None
+    return Path.home()
+
+
+def _refresh_fleet_report(codex_home: str | None) -> None:
+    home = _fleet_report_home(codex_home)
+    if home is None:
+        return
+    try:
+        result = FR.scan_fleet(home, FR._utcnow())
+        FR._write_report(home, FR.render_markdown(result))
+    except Exception:
+        return
+
+
+def _fleet_summary_line(codex_home: str | None, refresh: bool = False) -> str | None:
     """Best-effort first summary line of <codex-home>/FLEET-REPORT.md (written
     by fleet_report.py), for the digest header context. Missing/unreadable
-    file -> None; NEVER raises. Does not import fleet_report — reads the file
-    text only, matching this module's existing best-effort-hook style (see
-    objectives_line)."""
+    file -> None; NEVER raises."""
+    if refresh:
+        _refresh_fleet_report(codex_home)
     try:
         home = Path(codex_home).expanduser() if codex_home \
             else Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
@@ -825,7 +862,7 @@ def main(argv: list[str]) -> int:
                           "malformed": malformed}, indent=2))
         return 0
 
-    fleet_summary = _fleet_summary_line(args.codex_home)
+    fleet_summary = _fleet_summary_line(args.codex_home, refresh=args.write)
     digest = build_digest(items, malformed, today, resolved, fleet_summary)
     print(digest)
 

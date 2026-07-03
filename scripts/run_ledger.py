@@ -15,10 +15,11 @@ updates a MACHINE-OWNED counters block in `<job_dir>/memory.md` delimited by
     last_success: <iso or empty>
 
 Counter rule: outcome in {"success", "no-op"} is a SUCCESS close (resets
-consecutive_failures to 0, sets last_success). Any other outcome is a
-FAILURE close (increments consecutive_failures, leaves last_success alone).
-If consecutive_failures >= --threshold (default 3) after a failure close,
-`close` prints an `ESCALATE:` line and exits 3.
+consecutive_failures to 0, sets last_success). Lock/backpressure deferrals are
+NEUTRAL (preserve counters). Any other outcome is a FAILURE close (increments
+consecutive_failures, leaves last_success alone). If consecutive_failures >=
+--threshold (default 3) after a failure close, `close` prints an `ESCALATE:`
+line and exits 3.
 
 Exit codes:
   0  normal close (or successful open)
@@ -50,6 +51,16 @@ MEMORY_NAME = "memory.md"
 COUNTERS_START = "<!-- ao:counters -->"
 COUNTERS_END = "<!-- /ao:counters -->"
 SUCCESS_OUTCOMES = {"success", "no-op"}
+NEUTRAL_OUTCOMES = {"deferred"}
+NEUTRAL_FAILURE_CLASSES = {
+    "backpressure",
+    "blocked-by-active-workspace-lock",
+    "blocked-by-concurrency-lock",
+    "blocked-by-lock",
+    "blocked-by-workspace-lock",
+    "duplicate-start",
+}
+COUNTER_ACTIONS = {"auto", "failure", "neutral", "success"}
 DEFAULT_THRESHOLD = 3
 EXIT_USAGE = 1
 EXIT_ESCALATE = 3
@@ -161,7 +172,8 @@ def _parse_counters_block(text: str) -> tuple[int, str]:
     """Extract (consecutive_failures, last_success) from an existing block.
     Defaults to (0, "") if absent or unparsable."""
     match = re.search(
-        r"consecutive_failures:\s*(\d+)\s*\nlast_success:\s*(.*)", text
+        r"consecutive_failures:[ \t]*(\d+)[ \t]*\nlast_success:[ \t]*([^\n]*)",
+        text,
     )
     if not match:
         return 0, ""
@@ -170,6 +182,8 @@ def _parse_counters_block(text: str) -> tuple[int, str]:
     except ValueError:
         failures = 0
     last_success = match.group(2).strip()
+    if last_success == COUNTERS_END:
+        last_success = ""
     return failures, last_success
 
 
@@ -180,6 +194,26 @@ def _render_counters_block(consecutive_failures: int, last_success: str) -> str:
         f"last_success: {last_success}\n"
         f"{COUNTERS_END}"
     )
+
+
+def _strip_orphan_counter_end_markers(text: str) -> str:
+    """Remove stray `<!-- /ao:counters -->` lines left by older bad parses."""
+    lines = text.splitlines()
+    cleaned: list[str] = []
+    in_block = False
+    for line in lines:
+        marker = line.strip()
+        if marker == COUNTERS_START:
+            in_block = True
+            cleaned.append(line)
+            continue
+        if marker == COUNTERS_END:
+            if in_block:
+                cleaned.append(line)
+                in_block = False
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned) + ("\n" if text.endswith("\n") else "")
 
 
 def _update_memory_counters(
@@ -198,6 +232,7 @@ def _update_memory_counters(
     else:
         sep = "" if existing.endswith("\n") else "\n"
         updated = existing + sep + "\n" + new_block + "\n"
+    updated = _strip_orphan_counter_end_markers(updated)
     memory_path.write_text(updated, encoding="utf-8")
 
 
@@ -211,11 +246,26 @@ def _read_counters(job_dir: Path) -> tuple[int, str]:
     return _parse_counters_block(match.group(0))
 
 
-def _next_counters(
-    outcome: str, prev_failures: int, prev_last_success: str, when_iso: str
-) -> tuple[int, str]:
+def _counter_action(args: argparse.Namespace) -> str:
+    counter = getattr(args, "counter", "auto")
+    if counter != "auto":
+        return counter
+    outcome = (args.outcome or "").strip().lower()
+    failure_class = (args.failure_class or "").strip().lower()
     if outcome in SUCCESS_OUTCOMES:
+        return "success"
+    if outcome in NEUTRAL_OUTCOMES or failure_class in NEUTRAL_FAILURE_CLASSES:
+        return "neutral"
+    return "failure"
+
+
+def _next_counters(
+    action: str, prev_failures: int, prev_last_success: str, when_iso: str
+) -> tuple[int, str]:
+    if action == "success":
         return 0, when_iso
+    if action == "neutral":
+        return prev_failures, prev_last_success
     return prev_failures + 1, prev_last_success
 
 
@@ -231,12 +281,13 @@ def cmd_close(args: argparse.Namespace) -> int:
     _remove_run_start(job_dir)
 
     prev_failures, prev_last_success = _read_counters(job_dir)
+    counter_action = _counter_action(args)
     consecutive_failures, last_success = _next_counters(
-        args.outcome, prev_failures, prev_last_success, record["when"]
+        counter_action, prev_failures, prev_last_success, record["when"]
     )
     _update_memory_counters(job_dir, consecutive_failures, last_success)
 
-    if consecutive_failures >= args.threshold:
+    if counter_action == "failure" and consecutive_failures >= args.threshold:
         print(
             f"ESCALATE: {consecutive_failures} consecutive failures "
             f"(failure_class={args.failure_class}, stop_reason={args.stop_reason}) "
@@ -244,7 +295,10 @@ def cmd_close(args: argparse.Namespace) -> int:
         )
         return EXIT_ESCALATE
 
-    print(f"CLOSED outcome={args.outcome} consecutive_failures={consecutive_failures}")
+    print(
+        f"CLOSED outcome={args.outcome} counter={counter_action} "
+        f"consecutive_failures={consecutive_failures}"
+    )
     return 0
 
 
@@ -274,6 +328,9 @@ def main(argv: list[str]) -> int:
     c.add_argument("--notes", default="", help="free-text prose for the run entry")
     c.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD,
                     help=f"consecutive-failure escalation threshold (default: {DEFAULT_THRESHOLD})")
+    c.add_argument("--counter", choices=sorted(COUNTER_ACTIONS), default="auto",
+                    help="counter treatment: auto, success, failure, or neutral "
+                         "(default: auto)")
     c.set_defaults(func=cmd_close)
 
     args = ap.parse_args(argv)
