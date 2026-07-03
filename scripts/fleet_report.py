@@ -298,8 +298,11 @@ def scan_fleet(home: Path, now: datetime) -> dict:
         root_template = adapter.get("automations_root")
         if not root_template:
             continue
-        root = Path(root_template.replace("~", str(home), 1)).expanduser() \
-            if root_template.startswith("~") else Path(root_template)
+        if root_template.startswith("~"):
+            root = Path(root_template.replace("~", str(home), 1)).expanduser()
+        else:
+            root = Path(home, *Path(root_template).parts[1:]) \
+                if Path(root_template).is_absolute() else Path(home, root_template)
         if not root.is_dir():
             continue
         agents_scanned.append(agent_name)

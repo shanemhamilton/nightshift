@@ -625,6 +625,56 @@ def test_run_ledger_blank_last_success_counter_repair(root: Path) -> None:
           "consecutive_failures: 3" in memory_text, memory_text)
 
 
+@register("run_ledger: counters block is parsed tolerant of field order (no silent reset)")
+def test_run_ledger_counters_field_order_tolerant(root: Path) -> None:
+    # Regression: the old single positional regex required last_success to
+    # immediately follow consecutive_failures. A reordered/whitespace-varied
+    # block silently reset counters to (0, ""), losing failure state that
+    # drives the escalation stop-rule. The tolerant parser must recover both.
+    job_dir = make_job_dir(root, "ledger-field-order")
+    (job_dir / "memory.md").write_text(
+        "preface\n"
+        "<!-- ao:counters -->\n"
+        "last_success: 2026-06-01T00:00:00+00:00\n"   # fields reordered
+        "consecutive_failures: 2\n"
+        "<!-- /ao:counters -->\n"
+        "tail\n",
+        encoding="utf-8",
+    )
+    closed = run_ledger(
+        "close", str(job_dir),
+        "--outcome", "failed", "--units", "0",
+        "--stop-reason", "test-failure", "--failure-class", "test-failure",
+        "--threshold", "9",
+    )
+    check("reordered-counters close exits 0", closed.returncode == 0,
+          closed.stdout + closed.stderr)
+    memory_text = (job_dir / "memory.md").read_text(encoding="utf-8")
+    # If the block had been silently reset to 0, a failed close would read 1.
+    check("prior consecutive_failures (2) preserved, incremented to 3",
+          "consecutive_failures: 3" in memory_text, memory_text)
+
+
+@register("fleet_health: BLANK-LASTRUN is schema-aware (no legacy false positives)")
+def test_fleet_health_blank_lastrun_schema_aware(root: Path) -> None:
+    # Regression: the old check flagged EVERY legacy record (blank_record()
+    # always sets when=None) and never inspected a blank `when` on
+    # frontmatter/template records. _check_blank_lastrun must judge legacy by
+    # `raw` and frontmatter/template by `when`.
+    fn = FLEET_HEALTH._check_blank_lastrun
+    check("missing record (None) is BLANK-LASTRUN", fn(None, {}) is True)
+    check("legacy with prose raw is NOT flagged",
+          fn({"schema": "legacy", "raw": "did work last night", "when": None}, {}) is False)
+    check("legacy with blank raw IS flagged",
+          fn({"schema": "legacy", "raw": "   ", "when": None}, {}) is True)
+    check("frontmatter with blank when IS flagged",
+          fn({"schema": "frontmatter", "when": None}, {}) is True)
+    check("frontmatter with real when is NOT flagged",
+          fn({"schema": "frontmatter", "when": "2026-07-01T03:00:00+00:00"}, {}) is False)
+    check("template with blank when IS flagged",
+          fn({"schema": "template", "when": ""}, {}) is True)
+
+
 @register("run_ledger: lock/backpressure deferrals are neutral counter events")
 def test_run_ledger_neutral_deferral_counter(root: Path) -> None:
     job_dir = make_job_dir(root, "ledger-neutral-deferral")

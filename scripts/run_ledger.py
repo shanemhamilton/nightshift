@@ -170,20 +170,28 @@ def _remove_run_start(job_dir: Path) -> None:
 # --- close: counters block ---------------------------------------------------
 def _parse_counters_block(text: str) -> tuple[int, str]:
     """Extract (consecutive_failures, last_success) from an existing block.
+
+    Parses each `key: value` line independently (same lenient, order-agnostic
+    style as run_lock.parse_owner / state_schema._parse_frontmatter) rather
+    than matching both fields with one positional regex. This way field
+    order, extra whitespace, or an unrelated field inserted between the two
+    known keys does not silently reset both counters to (0, "").
     Defaults to (0, "") if absent or unparsable."""
-    match = re.search(
-        r"consecutive_failures:[ \t]*(\d+)[ \t]*\nlast_success:[ \t]*([^\n]*)",
-        text,
-    )
-    if not match:
-        return 0, ""
-    try:
-        failures = int(match.group(1))
-    except ValueError:
-        failures = 0
-    last_success = match.group(2).strip()
-    if last_success == COUNTERS_END:
-        last_success = ""
+    failures = 0
+    last_success = ""
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, _, rest = line.partition(":")
+        key = key.strip()
+        rest = rest.strip()
+        if key == "consecutive_failures":
+            try:
+                failures = int(rest)
+            except ValueError:
+                failures = 0
+        elif key == "last_success":
+            last_success = rest
     return failures, last_success
 
 

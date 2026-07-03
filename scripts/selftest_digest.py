@@ -399,6 +399,25 @@ def test_write_skips_fleet_refresh_when_home_unmappable(root: Path) -> None:
           not (codex_home / ".codex").exists())
 
 
+def test_reserved_suites_dir_not_a_job(root: Path) -> None:
+    # Regression: iter_queue_files must exclude RESERVED_JOB_DIR_NAMES (e.g.
+    # "suites"), like fleet_health/fleet_report do. A stray human-approval.md
+    # under a reserved dir must not surface as a phantom job.
+    codex_home = root / "phantom-home"
+    autos = codex_home / "automations"
+    fseen = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+    make_job(autos, "demo-app-repo-hygiene", STRUCTURED_ITEM.format(date=fseen))
+    make_job(autos, "suites", STRUCTURED_ITEM.format(date=fseen))  # reserved dir name
+
+    rc, out = run_main(["--write", "--codex-home", str(codex_home)])
+    check("reserved-dir: --write exits 0", rc == 0, out)
+    digest_text = (codex_home / "DAILY-APPROVALS.md").read_text(encoding="utf-8")
+    check("reserved-dir: a real job is still surfaced",
+          "<!-- ao:item id=ao_" in digest_text, digest_text)
+    check("reserved-dir: stray file under suites/ is not surfaced as a job",
+          "suites/human-approval.md" not in digest_text, digest_text)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -412,6 +431,7 @@ def main() -> int:
         test_project_fallback_full_job_id(root)
         test_write_refreshes_fleet_report_summary(root)
         test_write_skips_fleet_refresh_when_home_unmappable(root)
+        test_reserved_suites_dir_not_a_job(root)
 
     print(f"\n{PASSED} passed, {FAILED} failed")
     return 1 if FAILED else 0

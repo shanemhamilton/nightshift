@@ -168,11 +168,20 @@ def iter_queue_files(codex_home: str | None, project_index: dict[str, str] | Non
     project_index is {job_id: project} built from the manifests under the same
     codex_home (see build_project_index); pass None to fall back to the full
     job id for every job (used only by callers that don't need manifest
-    resolution, e.g. ad-hoc scripts — main() always builds and passes one)."""
+    resolution, e.g. ad-hoc scripts — main() always builds and passes one).
+
+    Job-dir enumeration excludes dot-prefixed dirs (.archive/.disabled) AND
+    reserved non-job dirs (FR.RESERVED_JOB_DIR_NAMES, e.g. `suites/`) — the
+    same reserved-name set fleet_health.py and fleet_report.py filter on, kept
+    as one shared definition. Unlike those two scanners this does NOT also
+    require the adapter's job_file (e.g. automation.toml) to be present: a
+    human-approval.md can legitimately exist before a job is fully
+    provisioned, and the digest's job is to surface it, not gate on layout."""
     index = project_index if project_index is not None else {}
     for agent, root in _roots(codex_home):
         for job_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-            if job_dir.name.startswith("."):  # .archive/.disabled
+            name = job_dir.name
+            if name.startswith(".") or name in FR.RESERVED_JOB_DIR_NAMES:
                 continue
             f = job_dir / APPROVAL_FILE
             if f.is_file():
@@ -352,10 +361,20 @@ def _fmt_item(it: dict, today: _dt.date) -> str:
 def _fleet_report_home(codex_home: str | None) -> Path | None:
     """Home dir for fleet_report.py, or None when --codex-home is custom.
 
-    fleet_report.py scans `<home>/.codex/automations`. If --codex-home is an
-    arbitrary temp/custom directory that is not literally named `.codex`, there
-    is no safe inverse mapping to `<home>`, so the digest only reads any existing
-    FLEET-REPORT.md instead of guessing.
+    --codex-home follows the same contract as build_project_index/cmd_resolve/
+    the CODEX_HOME env default: it IS the `.codex` dir itself. fleet_report.py
+    scans `<home>/.codex/automations` (agent_adapters' `~/.codex/automations`
+    template with `home` substituted for `~`) and _write_report always writes
+    to `<home>/.codex/FLEET-REPORT.md` — i.e. fleet_report.py can only ever
+    target a directory that is *literally* named `.codex` sitting under some
+    `home`. So home/.codex/automations only equals the real --codex-home/
+    automations dir this module just scanned when codex_home.name == ".codex";
+    for any other name there is no `home` that maps back to it (writing one
+    anyway would silently produce a FLEET-REPORT.md at a path this module's own
+    _fleet_summary_line, which reads <codex-home>/FLEET-REPORT.md directly,
+    would never see — a strictly worse failure than skipping). Skipping the
+    refresh and falling back to reading any pre-existing FLEET-REPORT.md is the
+    correct behavior here, not a bug.
     """
     if codex_home:
         home = Path(codex_home).expanduser()

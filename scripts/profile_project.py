@@ -29,7 +29,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
-import json
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -56,11 +56,13 @@ PHASE_SCHEDULE = {
     "reflector": "0 5 * * *",
 }
 
-# Must match optimize_codex_automations.py exactly.
-FINGERPRINT_FIELDS = (
-    "template", "template_version", "merge_authority",
-    "write_scope", "phase", "schedule", "params",
-)
+# Single source of truth for the approval fingerprint: import the optimizer's
+# definition rather than re-declaring it, so the two can never drift.
+_OPT_PATH = Path(__file__).resolve().parent / "optimize_codex_automations.py"
+_opt_spec = importlib.util.spec_from_file_location("ao_opt", _OPT_PATH)
+OPT = importlib.util.module_from_spec(_opt_spec)
+_opt_spec.loader.exec_module(OPT)  # type: ignore[union-attr]
+FINGERPRINT_FIELDS = OPT.FINGERPRINT_FIELDS
 
 INTEGRATOR_ID = "repo-hygiene"
 
@@ -202,22 +204,26 @@ def detect(root: Path) -> dict:
         "go.sum": ("govulncheck",),
         "Cargo.lock": ("cargo-audit",),
     }
-    audited_lockfile = None
     audited_tool = None
+    audited_lockfile = None
     for fname, tools in ECOSYSTEM_AUDIT_TOOLS.items():
         if not (root / fname).exists():
             continue
         found_tool = next((t for t in tools if _which(t)), None)
         if found_tool:
-            audited_lockfile = fname
             audited_tool = found_tool
+            audited_lockfile = fname
             break
     secret_scan = _which("gitleaks") or _which("trufflehog") or _exists(root, ".gitleaks.toml")
     sast = _which("semgrep") or _exists(root, ".semgrep.yml", ".semgrep")
     if npm_lockfile:
         scanner_ev = f"npm audit (lockfile: {npm_lockfile})"
     elif audited_tool:
-        scanner_ev = f"{audited_tool} on PATH"
+        # Name the covered lockfile explicitly: a repo can have multiple
+        # ecosystem lockfiles (e.g. Gemfile.lock + Cargo.lock), and this
+        # loop stops at the first one with a tool on PATH — so "<tool> on
+        # PATH" alone doesn't say which ecosystem is actually protected.
+        scanner_ev = f"{audited_tool} on PATH (covers {audited_lockfile})"
     elif secret_scan:
         scanner_ev = "secret scanner"
     elif sast:
@@ -454,18 +460,8 @@ def stagger_schedules(jobs: list[dict], project: str) -> list[dict]:
     return jobs
 
 
-# --- fingerprint (must match optimizer) --------------------------------------
-def compute_fingerprint(job: dict) -> str:
-    norm = {}
-    for f in FINGERPRINT_FIELDS:
-        v = job.get(f)
-        if f == "write_scope" and isinstance(v, list):
-            v = sorted(v)
-        if f == "params" and isinstance(v, dict):
-            v = {k: v[k] for k in sorted(v)}
-        norm[f] = v
-    blob = json.dumps(norm, sort_keys=True, separators=(",", ":"))
-    return "ao1:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+# --- fingerprint: reuse the optimizer's definition (single source of truth) ---
+compute_fingerprint = OPT.compute_fingerprint
 
 
 # --- minimal TOML emitter (for our known structure) --------------------------

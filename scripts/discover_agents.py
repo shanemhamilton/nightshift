@@ -51,7 +51,13 @@ def expand(path: str | None, home: Path) -> Path | None:
     return Path(path)
 
 
-def detect_block(text: str, cfg: dict) -> tuple[bool, int | None]:
+def detect_block(text: str | None, cfg: dict) -> tuple[bool | None, int | None]:
+    """(has_block, version). has_block is None when `text` is None, meaning the
+    prompt itself could not be extracted (e.g. malformed automation.toml) — that
+    is a parse failure, not a confirmed "no block" finding, and callers must not
+    conflate the two."""
+    if text is None:
+        return (None, None)
     begin, _end = cfg["protocol_markers"]
     if begin not in text:
         return (False, None)
@@ -109,17 +115,23 @@ def codex_meta(job_file: Path) -> dict:
     return {"name": data.get("name"), "workspace": workspace}
 
 
-def prompt_text_for(job_file: Path, cfg: dict) -> str:
-    """Return the text to scan for a protocol block, per agent format."""
+def prompt_text_for(job_file: Path, cfg: dict) -> str | None:
+    """Return the text to scan for a protocol block, per agent format.
+
+    Returns None if a TOML job's prompt could not be extracted (malformed
+    automation.toml) — this must be treated as UNKNOWN downstream, never as
+    "prompt present but has no block". Falling back to the raw TOML text would
+    let detect_block() scan scaffolding (version, cwds, etc.) and emit a false
+    "NO protocol block" finding for what is actually a parse failure.
+    """
     raw = job_file.read_text(encoding="utf-8", errors="replace")
     key = cfg["prompt_key"]
     if key and tomllib and job_file.suffix == ".toml":
         try:
             val = tomllib.loads(raw).get(key)
-            if isinstance(val, str):
-                return val
-        except Exception:
-            return raw
+        except tomllib.TOMLDecodeError:
+            return None
+        return val if isinstance(val, str) else None
     return raw  # SKILL.md / prompt.md: the body itself
 
 
@@ -242,7 +254,12 @@ def main(argv: list[str]) -> int:
                 if j["orphan"]:
                     print(f"  - {j['id']:42} ORPHAN (no job file)")
                 else:
-                    blk = (f"protocol v{j['version']}" if j["block"] else "NO protocol block")
+                    if j["block"] is None:
+                        blk = "UNKNOWN (could not parse prompt)"
+                    elif j["block"]:
+                        blk = f"protocol v{j['version']}"
+                    else:
+                        blk = "NO protocol block"
                     sc = "" if not j["missing_sidecars"] else \
                         f"  missing: {', '.join(j['missing_sidecars'])}"
                     print(f"  - {j['id']:42} {blk}{sc}")

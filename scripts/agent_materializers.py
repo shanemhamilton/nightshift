@@ -280,8 +280,11 @@ def materialize(agent: str, job: dict, *, cwd: str, model: str | None = None,
                f"{job.get('phase','?')}), schedule '{job.get('schedule','?')}', "
                f"workspace {cwd}.\n# Create it in the Cursor dashboard/API; "
                f"add the managed protocol block to its prompt.")
+    apply_note = ("--apply performed no local write" if apply
+                  else "dry run — nothing would be written locally either way")
     return {"action": "emit", "emit": payload,
-            "notes": "cloud resource — create it yourself in Cursor"}
+            "notes": f"cursor is cloud-managed; {apply_note}; "
+                     "create/update the automation yourself in Cursor"}
 
 
 def disable(agent: str, job: dict, *, apply: bool = False,
@@ -295,7 +298,6 @@ def disable(agent: str, job: dict, *, apply: bool = False,
         toml_path = root / jid / "automation.toml"
         if apply and toml_path.is_file():
             raw = toml_path.read_text(encoding="utf-8")
-            import re
             new = re.sub(r'(?m)^status\s*=\s*".*"$', 'status = "disabled"', raw)
             toml_path.write_text(new, encoding="utf-8")
         return {"action": "disable", "path": str(toml_path),

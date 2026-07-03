@@ -20,7 +20,9 @@ root, evaluates five independent flags:
   (c) EMPTY-RUNS      an ACTIVE job whose `runs/` dir is missing or empty
                       (never produced a ledger entry).
   (d) BLANK-LASTRUN   last-run.md missing, empty, or unparseable (parse
-                      returns None, or schema=="legacy" with empty raw).
+                      returns None, or schema=="legacy" with empty raw), OR
+                      a frontmatter/template record with a blank `when`
+                      field (a recognized-but-empty completion timestamp).
   (e) HUGE-MEMORY     `memory.md` larger than 32 KiB.
 
 Additionally, per agent it reports fleet-level:
@@ -110,23 +112,10 @@ def _load_toml(path: Path) -> dict:
 
 
 def _overdue_window_hours(job_dir: Path, adapter: dict) -> int:
-    """Loosely derive an expected close cadence in hours. Falls back to the
-    default 26h window whenever the cadence can't be confidently parsed."""
-    if adapter.get("schedule_field") != "rrule":
-        return DEFAULT_OVERDUE_WINDOW_HOURS
-    toml_path = job_dir / "automation.toml"
-    data = _load_toml(toml_path)
-    rrule = data.get("rrule")
-    if not isinstance(rrule, str):
-        return DEFAULT_OVERDUE_WINDOW_HOURS
-    parts = dict(
-        p.split("=", 1) for p in rrule.split(";") if "=" in p
-    )
-    freq = parts.get("FREQ", "").upper()
-    if freq == "DAILY":
-        return DEFAULT_OVERDUE_WINDOW_HOURS
-    # WEEKLY/MONTHLY/anything else: cadence isn't a simple daily window, and
-    # we don't have enough here to safely derive a longer one — fall back.
+    """Expected close-cadence window in hours. Every cadence currently uses the
+    single default window — cadence-aware windows (e.g. a longer window for
+    WEEKLY/MONTHLY rrules) are not yet derived. Kept as a function so callers
+    have a single seam to extend when per-cadence windows are implemented."""
     return DEFAULT_OVERDUE_WINDOW_HOURS
 
 
@@ -177,12 +166,20 @@ def _last_run_record(job_dir: Path) -> dict | None:
 
 
 def _check_blank_lastrun(record: dict | None, detail: dict) -> bool:
+    """`when` is a real, populated key only for schema in {frontmatter,
+    template} (state_schema._parse_frontmatter / _parse_template). Legacy
+    records (state_schema._parse_legacy) are freeform prose with no
+    recognizable fields at all, so blank_record() always leaves `when` as
+    None there regardless of content — checking `when` against a legacy
+    record can never distinguish corrupt from healthy, so legacy status is
+    judged by `raw` alone (empty/whitespace-only raw == corrupt)."""
     if record is None:
         return True
-    if record.get("schema") == "legacy" and not (record.get("raw") or "").strip():
-        return True
-    if not record.get("when") and record.get("schema") == "legacy":
-        return True
+    schema = record.get("schema")
+    if schema == "legacy":
+        return not (record.get("raw") or "").strip()
+    if schema in ("frontmatter", "template"):
+        return not record.get("when")
     return False
 
 

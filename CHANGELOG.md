@@ -4,6 +4,48 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `discover_agents.py`: a malformed Codex `automation.toml` no longer surfaces
+  as a false "NO protocol block". A parse failure now reports a distinct
+  `UNKNOWN (could not parse prompt)` state instead of scanning the raw TOML
+  body as if it were the prompt.
+- `approval_digest.py`: the approval scanner now excludes reserved non-job
+  directories (e.g. `suites/`), matching `fleet_health.py`/`fleet_report.py`, so
+  a stray `human-approval.md` under a reserved dir no longer appears as a
+  phantom job.
+- `run_ledger.py`: the `ao:counters` block is now parsed tolerant of field
+  order and whitespace, so a reordered or reformatted block no longer silently
+  resets `consecutive_failures`/`last_success` to zero (which would defeat the
+  escalation stop-rule).
+- `fleet_health.py`: `BLANK-LASTRUN` detection is now schema-aware — legacy
+  records are judged by their `raw` body (fixing a false positive that flagged
+  every legacy record), and frontmatter/template records with a blank `when`
+  are now correctly flagged.
+- `profile_project.py`: the security-scanner rationale now names the lockfile a
+  found audit tool covers (e.g. `cargo-audit on PATH (covers Cargo.lock)`), so a
+  multi-ecosystem repo is not implied to be fully scanned.
+- `lifecycle.py`: `adopt` now errors clearly ("No such suite manifest") when
+  `--suite` looks like a filesystem path that does not exist, instead of
+  silently reinterpreting a typo'd path as a project slug.
+- `agent_materializers.py`: the cursor (cloud-managed) materialize action now
+  states that `--apply` performs no local write, so a dry run and an apply are
+  no longer indistinguishable.
+- `fleet_report.py`: `scan_fleet` now honors `--home` for automations roots
+  that are not `~`-prefixed (latent; no shipped adapter was affected).
+- `optimize_codex_automations.py`: corrected the same-time collision warning to
+  format job A's own minute (cosmetic; the value was previously correct only by
+  coincidence).
+
+### Changed
+- Internal deduplication (no behavior change): `profile_project.py` now imports
+  `FINGERPRINT_FIELDS`/`compute_fingerprint` from `optimize_codex_automations.py`
+  instead of a hand-synced copy, removing a silent-drift risk on the approval
+  fingerprint. Also folded duplicated logic in `lifecycle.py`
+  (`_auto_assign_integrator`), collapsed dead branches in `fleet_health.py`
+  (`_overdue_window_hours`), and removed a redundant import and a dead variable.
+
 ## [0.7.5] — 2026-07-03
 
 ### Fixed
