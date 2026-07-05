@@ -4,7 +4,7 @@ lifecycle.py — manage a single automation across its whole life, on any agent.
 
 Four verbs, one front door:
   setup   profile a project and stand up its whole suite (propose → confirm → install)
-  add     add one pattern (P1..P10) to an existing suite
+  add     add one pattern (P1..P11) to an existing suite
   remove  retire a job — DISABLE by default (reversible), --purge to archive+delete
   update  change a job's schedule / params / scope / mode / model, re-gated
 
@@ -165,7 +165,7 @@ def cmd_setup(args) -> int:
         print(f"Not a directory: {root}")
         return 2
     caps = PP.detect(root)
-    jobs, skipped = PP.decide(caps)
+    jobs, skipped = PP.decide(caps, orchestrated=not args.classic_suite)
     PP.localize(jobs, root.name)  # project-scope ids + stamp display names
     suite = {"project": root.name, "workspace": str(root), "state_dir": "state"}
     print(PP.rationale_text(caps, jobs, skipped) + "\n")
@@ -210,7 +210,7 @@ def cmd_add(args) -> int:
         print("No workspace: pass --workspace or set [suite].workspace.")
         return 2
     caps = PP.detect(Path(workspace).expanduser())
-    proposed, skipped = PP.decide(caps)
+    proposed, skipped = PP.decide(caps, orchestrated=(args.pattern == "P11"))
     cand = next((j for j in proposed if j.get("template") == args.pattern), None)
     if cand is None:
         reason = next((r for pid, r in skipped if pid == args.pattern), "capability missing")
@@ -456,7 +456,10 @@ def main(argv: list[str]) -> int:
     _common(s, needs_suite=False)
     s.set_defaults(func=cmd_setup)
 
-    a = sub.add_parser("add", help="add one pattern (P1..P10) to a suite")
+    s.add_argument("--classic-suite", action="store_true",
+                   help="install separate P1-P10 jobs instead of the default P11 orchestrator")
+
+    a = sub.add_parser("add", help="add one pattern (P1..P11) to a suite")
     a.add_argument("--pattern", required=True, choices=sorted(OPT.KNOWN_TEMPLATES))
     a.add_argument("--id", default=None, help="override the job id")
     a.add_argument("--workspace", default=None, help="project dir (default: [suite].workspace)")
@@ -489,7 +492,7 @@ def main(argv: list[str]) -> int:
     d.add_argument("--phase", required=True,
                    choices=["producer", "integrator", "janitor", "reflector"])
     d.add_argument("--template", required=True,
-                   help="P1..P10, or 'custom' for a bespoke prompt (drift-tracked via prompt_hash)")
+                   help="P1..P11, or 'custom' for a bespoke prompt (drift-tracked via prompt_hash)")
     d.add_argument("--merge-authority", action="store_true",
                    help="mark this job as the suite's sole merge authority")
     d.add_argument("--scope", action="append", help="write_scope entry (repeatable)")

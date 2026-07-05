@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pattern_bodies.py — adaptive task bodies + per-template defaults for P1..P10.
+pattern_bodies.py — adaptive task bodies + per-template defaults for P1..P11.
 
 Pure data, kept separate from the materializer logic that consumes it. Each body
 is a parameterized DISCOVER-then-ACT instruction; it never hardcodes a project
@@ -37,6 +37,10 @@ DEFAULTS = {
     "P9": {"reasoning_effort": "low"},  # cross-project digest: no tunable caps; channels are flags on the script
     "P10": {"max_docsets": 5, "require_doc_build": True, "include_inline_docstrings": False,
             "reasoning_effort": "low"},
+    "P11": {"default_branch": "main", "enabled_lanes": "P3, P5, P8",
+            "producer_lanes": "none", "reflector_lanes": "P5, P8",
+            "janitor_enabled": False, "gate_mode": "shadow",
+            "max_total_units": 12, "reasoning_effort": "high"},
 }
 
 BODIES = {
@@ -124,4 +128,31 @@ Goal: keep project documentation in sync with the code that has actually landed 
 5. Gate on the docs build when one exists: if require_doc_build is {require_doc_build} and a doc build / link-check is detectable, it MUST pass before handoff — a doc change that breaks the build or a cross-reference is not done. Inline docstrings and code comments stay OUT of scope unless include_inline_docstrings is {include_inline_docstrings}, because editing them touches source files (P6's territory for behavior, P10 only when explicitly enabled).
 6. Evidence per unit = the doc diff + the exact code refs (path:symbol) each change is grounded in + generator / doc-build status. Keep memory to fingerprints + a drift count, never doc contents.
 7. If a dirty primary checkout has blocked a doc unit on consecutive runs, prepare and verify it in an isolated `git worktree add <scratch> origin/<default_branch>` and hand off the branch; never reset or clean the user's working tree.""",
+
+"P11": """## Task — project night orchestrator (P11, coordinator + SOLE MERGE AUTHORITY)
+Goal: run this project's overnight suite as ONE lock-owning operator instead of separate colliding scheduled jobs. You hold the project/workspace lock once, dispatch bounded subagents or role-lanes inside this run, then produce one coherent closeout.
+
+Selected lanes from profiling: {enabled_lanes}
+Producer lanes: {producer_lanes}
+Reflector lanes: {reflector_lanes}
+Janitor enabled: {janitor_enabled}
+Default branch: {default_branch}
+Gate mode: {gate_mode}
+Total unit budget: {max_total_units}
+
+1. Acquire one job lock and every workspace lock the project may mutate before repo inspection. For split repos, discover nested/sibling git repos first, then acquire all of them. If any lock is live or unexpired, defer once; do not launch partial overlapping work.
+2. Build a single run plan from `PROJECT-QUEUE.md`, this job's queues, prior sidecars from any legacy per-pattern jobs, and live repo/tracker/deploy state. Prefer active human objectives and newly unblocked work over stale private queues.
+3. Run producer lanes inside this same session, using subagents when available:
+   - P1 coverage/test-quality: pick bounded behavior-protection units.
+   - P2 product-value: drive the real app, fix only confirmed/replayed user-facing issues.
+   - P6 simplification: behavior-preserving only, with a safety net.
+   - P7 security: auto-fix only low-risk findings; queue high/auth/secret/crypto/config changes.
+   - P10 docs-sync: update user-facing docs only when landed code drifted.
+   Skip any producer lane not listed in `Producer lanes`, unless the live project now clearly has that capability and adding it stays inside the approved write scope. Each producer unit must leave evidence and either a branch/ticket or a documented no-op/blocked reason.
+4. Run the P3 integration lane before ending. Drain every branch/ticket produced by this run or still queued from prior runs. Merge only through the safe-merge lane; otherwise push/park the branch and write one structured approval item. Because this coordinator is the only active merge authority, do not hand the same merge decision to another scheduled job.
+5. If `Janitor enabled` is true, run the P4 cleanup lane after integration: classify dirty files, stale worktrees, failed checks, and blocked branches. Clean only automation-owned, reversible leftovers; never reset or delete likely user work.
+6. Run reflector lanes last. P5 writes compact collaboration memory only when there is a durable lesson. P8 proposes or makes surgical instruction/dev-env changes only when evidence is strong; CI/hooks/settings/security-sensitive changes go to approval.
+7. Keep looping across lanes until the total unit budget is reached, queues are drained, two consecutive units block, a human approval boundary is reached, or the remaining lease is too short for another unit. Extend the lease only for legitimate integration drain work.
+8. Close out once: refresh fingerprints, update memory/ledger/project queue, release all locks with read-back, and emit one morning inbox item summarizing all lanes, all pushes/merges, and the exact decisions still needed.
+9. Do not run or depend on sibling scheduled jobs for the same project. If legacy separate jobs still exist, treat their sidecars as input history and leave their scheduling changes to lifecycle/scheduler updates.""",
 }

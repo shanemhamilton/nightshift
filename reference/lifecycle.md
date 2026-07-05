@@ -23,9 +23,10 @@ confirmation gate.
 ```bash
 SK=~/.codex/skills/automation-optimizer/scripts
 
-# setup — profile a project and stand up its suite
+# setup — profile a project and stand up its suite (P11 orchestrator by default)
 python3 $SK/lifecycle.py setup <repo> --agent codex            # dry run: propose
 python3 $SK/lifecycle.py setup <repo> --agent codex --apply    # confirm + install
+python3 $SK/lifecycle.py setup <repo> --classic-suite --agent codex --apply  # separate P1-P10 jobs
 
 # add — add one pattern to an existing suite (capability-checked)
 python3 $SK/lifecycle.py add --suite <suite.toml> --pattern P7 --agent codex
@@ -68,7 +69,7 @@ with `--id`). Run `discover_agents.py` to list the exact installed ids, names, a
   drafts a manifest `[[job]]` entry, validates the fleet, and on `--apply` writes the manifest and
   stamps approval — the live job's `prompt` is never read for rewriting and never touched. `--suite`
   accepts either an existing manifest path or a project slug (resolved/created under
-  `<codex-home>/automations/suites/<slug>.toml`). Use `--template P1`..`P10` for a known pattern (sets
+  `<codex-home>/automations/suites/<slug>.toml`). Use `--template P1`..`P11` for a known pattern (sets
   `template_version`) or `--template custom` for a bespoke job the optimizer doesn't own a body for
   (sets a `prompt_hash` drift marker instead — a sha256 prefix of the live prompt — so a later change
   to the live prompt is detectable, without lifecycle.py ever claiming to know that prompt's contents).

@@ -1,14 +1,28 @@
 # Adaptive Pattern Library
 
-Nine reusable per-project, capability-driven automation patterns (P1–P8 and P10) plus one fleet-global pattern (P9). They are written in terms of *discover X, then act*, never *run a fixed command*, so one template adapts across backend, iOS, and mixed projects. Each carries the managed optimizer block (`optimizer-block.md`) above its task body and is wired into a suite by `suite-manifest.md`.
+The default per-project automation is **P11**, a project night orchestrator that runs the producer/integrator/janitor/reflector lanes under one project lock. The classic individual lanes (P1–P8 and P10) remain available for `--classic-suite` setup or explicit lifecycle adds. One fleet-global pattern (P9) runs across projects. All templates are written in terms of *discover X, then act*, never *run a fixed command*, so one template adapts across backend, iOS, and mixed projects. Each carries the managed optimizer block (`optimizer-block.md`) above its task body and is wired into a suite by `suite-manifest.md`.
 
 Conventions used below:
 - **phase** — producer | integrator | janitor | reflector (defines run order; see manifest).
-- **merge_authority** — only the integrator is `true`. Producers/janitor/reflector are `false` and hand off via branches + tracker tickets.
+- **merge_authority** — only the integrator/coordinator is `true`. Producers/janitor/reflector are `false` and hand off via branches + tracker tickets.
 - **requires / degrades** — capabilities the job needs, and what it does when one is absent (always *propose-only or no-op + record why*, never guess).
 - **params** — manifest-overridable knobs with defaults.
 
 ---
+
+## P11 — project night orchestrator  (phase: integrator, merge_authority: TRUE — default)
+Coordinates the whole project as one scheduled job. This is the default suite shape because it avoids same-project jobs waking up inside each other's workspace-lock windows.
+
+- **requires:** a git repo. Individual lanes still require their own capabilities; absent lanes are skipped with reasons.
+- **degrades:** if no CI/gate signal is detected, starts in `shadow` gate mode for integration decisions; producer/reflector lanes can still inspect and prepare safe branches where evidence is sufficient.
+- **params:** `enabled_lanes`, `producer_lanes`, `reflector_lanes`, `janitor_enabled`, `default_branch`, `gate_mode`, `max_total_units = 12`.
+- **adaptive body:**
+  - Acquire one job lock and every workspace lock the project may mutate before repo inspection. For split repos, discover nested/sibling git repos first, then acquire all of them.
+  - Build one run plan from `PROJECT-QUEUE.md`, the orchestrator's queues, legacy per-pattern sidecars, and live repo/tracker/deploy state.
+  - Run enabled producer lanes inside this same session, using subagents or role-lanes when available. Each producer unit leaves evidence plus a branch/ticket, no-op, or blocked reason.
+  - Run the P3 integration lane before ending. Drain produced or previously queued branches/tickets through the safe-merge lane; otherwise push/park and write one structured approval item.
+  - Run P4 cleanup when enabled, then P5/P8 reflector lanes last. Close out once with one consolidated inbox item and all locks released/read back.
+  - Legacy separate scheduled jobs, if still installed, are treated as history sources only; scheduler changes are handled by lifecycle/scheduler updates, not from inside the run.
 
 ## P1 — coverage-and-quality ratchet  (phase: producer, merge_authority: false)
 From Example 1. Raise *meaningful* automated-test protection, then pivot to test quality.
@@ -166,6 +180,7 @@ Each template may carry an optional `reasoning_effort` default in `pattern_bodie
 
 - **P3** (integrator, sole merge authority) and **P7** (security sweep) → `"high"`. Both carry judgment-heavy classification (merge safety, severity triage) where a wrong call is costly.
 - **P9** (cross-project digest) and **P10** (docs-sync) → `"low"`. Both are mechanical/deterministic — P9 wraps a script and surfaces its output, P10 grounds every edit in verified code.
+- **P11** (project orchestrator) → `"high"`. It owns cross-lane prioritization and merge classification for the whole project run.
 - **All other patterns** (P1, P2, P4, P5, P6, P8) → unset. No `reasoning_effort` key is added, so the CLI/job default applies and no line is emitted in the `.toml`.
 
 **Precedence** (highest wins):
@@ -178,7 +193,17 @@ Each template may carry an optional `reasoning_effort` default in `pattern_bodie
 
 ## How they compose
 
-Default healthy DAG when all nine per-project patterns apply:
+Default healthy suite shape:
+
+```
+project orchestrator (P11)
+    ├─ producer lanes: P1 / P2 / P6 / P7 / P10, only when capabilities exist
+    ├─ integration lane: P3 safe-merge drain
+    ├─ janitor lane: P4 cleanup, only when producer work exists
+    └─ reflector lanes: P5 / P8
+```
+
+Classic DAG when `--classic-suite` is requested:
 
 ```
 producers (P1 coverage, P2 product-value, P6 simplification, P7 security, P10 docs-sync)
@@ -194,6 +219,6 @@ reflectors (P5 collaboration → memory, P8 dev-environment → instructions/con
         ← run last, review the whole night, bias to no change
 ```
 
-Producers never merge; they produce. The integrator is the single merge authority. The janitor depends on the producers and integrator finishing. The two reflectors run last and bias to no change — P5 tunes collaboration into memory, P8 keeps the instruction files and tooling current (instruction edits through the integrator's gate, execution-shaping config to the approval queue). The composer omits any pattern whose capabilities aren't present (e.g., P2 on a backend-only repo, P7 with no scanner) and still produces a valid smaller suite.
+In classic mode, producers never merge; they produce. The integrator is the single merge authority. The janitor depends on the producers and integrator finishing. The two reflectors run last and bias to no change — P5 tunes collaboration into memory, P8 keeps the instruction files and tooling current (instruction edits through the integrator's gate, execution-shaping config to the approval queue). The composer omits any lane whose capabilities aren't present (e.g., P2 on a backend-only repo, P7 with no scanner) and still produces a valid smaller P11 or classic suite.
 
-All producers can share the same producer window; they don't conflict because none of them merge — they only open branches and tickets that the single integrator later reconciles. P7's high-severity findings and P6's unprovable simplifications route to the approval queue rather than the integrator. P10 documents the default branch as it stood at the start of the window, so it trails this-night's freshly-merged code by one integrator cycle by design — it never documents code that hasn't passed the gate.
+Classic producers can share the same producer window; they don't conflict on merge authority because none of them merge, but they can still contend on shared workspace locks. P11 avoids that scheduler-level contention by running the same lanes inside one scheduled job. P7's high-severity findings and P6's unprovable simplifications route to the approval queue rather than the integrator. P10 documents the default branch as it stood at the start of the window, so in classic mode it trails this-night's freshly-merged code by one integrator cycle by design — it never documents code that hasn't passed the gate.

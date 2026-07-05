@@ -6,10 +6,12 @@ Two subcommands:
 
   profile  Read-only capability detection on a project, then emit a draft
            suite.toml (the coordinated automation suite) plus a plain-English
-           rationale. Picks only the patterns whose capabilities are present and
+           rationale. By default, git-backed projects are proposed as one P11
+           project orchestrator that runs producer/integrator/janitor/reflector
+           lanes under one lock. --classic-suite emits the older separate-job
+           shape. Picks only the patterns whose capabilities are present and
            degrades the rest to "skipped, with reason" — never guesses commands.
-           The suite is always structurally valid for the fleet validator
-           (exactly one merge authority, ordered phases, producers hand off).
+           The suite is always structurally valid for the fleet validator.
 
   approve  Stamp approval fingerprints into a suite.toml after a human has
            confirmed it. Implements the "confirm-once, then autonomous" gate.
@@ -285,7 +287,7 @@ def _job(jid, template, phase, *, merge_authority=False, write_scope=None,
     return j
 
 
-def decide(caps: dict) -> tuple[list[dict], list[tuple[str, str]]]:
+def decide_classic(caps: dict) -> tuple[list[dict], list[tuple[str, str]]]:
     jobs: list[dict] = []
     skipped: list[tuple[str, str]] = []
     src = caps["source_scopes"]
@@ -378,6 +380,85 @@ def decide(caps: dict) -> tuple[list[dict], list[tuple[str, str]]]:
                      write_scope=["CLAUDE.md", "AGENTS.md", "GEMINI.md",
                                   ".cursor/rules", ".claude/**", "**/memory.md"],
                      params={"lookback_hours": 24, "max_edits": 3}))
+    return jobs, skipped
+
+
+def decide(caps: dict, *, orchestrated: bool = True) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Choose the suite shape for a project.
+
+    Default composer behavior is now one P11 project orchestrator for git-backed
+    projects. The classic P1/P2/P3/... jobs remain available for explicit
+    lifecycle adds and `--classic-suite` setup/profile flows.
+    """
+    if not orchestrated or not caps["git"]:
+        return decide_classic(caps)
+
+    skipped: list[tuple[str, str]] = []
+    producers: list[str] = []
+
+    if caps["test_net"]:
+        producers.append("P1 coverage-and-quality")
+    else:
+        skipped.append(("P1", "coverage-and-quality lane disabled: no test runner / "
+                              "coverage capability detected"))
+
+    if caps["ui_driver"]:
+        producers.append("P2 product-value")
+    else:
+        skipped.append(("P2", "product-value lane disabled: no runnable UI driver "
+                              "(iOS simulator or web e2e harness) detected"))
+
+    if caps["test_net"] and caps["linter"]:
+        producers.append("P6 code-simplification")
+    elif caps["linter"]:
+        skipped.append(("P6", "code-simplification lane disabled: linter present but "
+                              "no test safety net to prove behavior-preserving refactors"))
+    else:
+        skipped.append(("P6", "code-simplification lane disabled: no complexity signal / "
+                              "linter detected"))
+
+    if caps["security_scanner"]:
+        producers.append("P7 code-security")
+    else:
+        skipped.append(("P7", "code-security lane disabled: no scanner detected — enable "
+                              "npm audit / pip-audit / gitleaks / semgrep, then re-profile"))
+
+    if caps["docs_surface"]:
+        producers.append("P10 documentation-sync")
+    else:
+        skipped.append(("P10", "documentation-sync lane disabled: no documentation surface "
+                               "(README, docs/, API spec, or docs generator) detected"))
+
+    enabled = producers + ["P3 repo-hygiene integrator"]
+    if producers:
+        enabled.append("P4 leftover resolver")
+    enabled += ["P5 collaboration meta-learner", "P8 dev-environment reflector"]
+
+    mode = "active" if caps["ci_gate"] else "shadow"
+    if mode == "shadow":
+        skipped.append(("note", "project orchestrator starts in shadow gate mode: no CI "
+                                "'gates pass' signal detected — integration lane reports "
+                                "would-merge actions until you configure the gate"))
+    skipped.append(("P11", "project orchestrator selected: individual P1-P10 lanes run "
+                           "inside one lock-owning scheduled job; use --classic-suite "
+                           "or lifecycle add for separate jobs"))
+
+    jobs = [_job(
+        "project-orchestrator", "P11", "integrator", merge_authority=True,
+        write_scope=["**"], mode=mode,
+        params={
+            "default_branch": caps["default_branch"],
+            "enabled_lanes": ", ".join(enabled),
+            "producer_lanes": ", ".join(producers) if producers else "none",
+            "reflector_lanes": "P5 collaboration meta-learner, P8 dev-environment reflector",
+            "janitor_enabled": bool(producers),
+            "gate_mode": mode,
+            "max_total_units": 12,
+        },
+    )]
+    # One orchestrator job runs the whole suite, so schedule it at the producer
+    # window rather than the old integrator window.
+    jobs[0]["schedule"] = PHASE_SCHEDULE["producer"]
     return jobs, skipped
 
 
@@ -534,7 +615,7 @@ def cmd_profile(args) -> int:
         print(f"Not a directory: {root}")
         return 2
     caps = detect(root)
-    jobs, skipped = decide(caps)
+    jobs, skipped = decide(caps, orchestrated=not args.classic_suite)
     localize(jobs, root.name)  # project-scope ids + stamp display names
     stagger_schedules(jobs, root.name)  # distinct cron minutes; no same-repo collisions
     suite = {"project": root.name, "workspace": str(root), "state_dir": "state"}
@@ -607,6 +688,8 @@ def main(argv: list[str]) -> int:
     p = sub.add_parser("profile", help="detect capabilities and emit a draft suite.toml")
     p.add_argument("path", nargs="?", default=".", help="project directory (default: .)")
     p.add_argument("--out", default=None, help="write suite.toml here (default: print only)")
+    p.add_argument("--classic-suite", action="store_true",
+                   help="emit separate P1-P10 jobs instead of the default P11 orchestrator")
     p.set_defaults(func=cmd_profile)
 
     a = sub.add_parser("approve", help="stamp approval fingerprints into a suite.toml")

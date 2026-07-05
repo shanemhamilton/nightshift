@@ -29,21 +29,37 @@ quiet_hours = "00:00-06:00"       # optional; informational
 night_start_hour = 0              # optional, default 0; see "Midnight-spanning schedules" below
 
 [[job]]
-id = "myskiniq-coverage-ratchet"  # project-scoped: "<slug>-<pattern>"
-name = "MySkinIQ Coverage Ratchet"  # registry display name
-template = "P1"                   # must be a known pattern id (P1..P10)
+id = "myskiniq-project-orchestrator"  # project-scoped: "<slug>-<pattern>"
+name = "MySkinIQ Project Orchestrator"  # registry display name
+template = "P11"                  # must be a known pattern id (P1..P11)
 template_version = 2
-phase = "producer"                # producer | integrator | janitor | reflector
-merge_authority = false
+phase = "integrator"              # P11 is the coordinator / sole merge authority
+merge_authority = true
 schedule = "0 1 * * *"            # standard 5-field cron
-write_scope = ["tests/**", "backend/**", "ios/**"]
-hands_off_to = "myskiniq-repo-hygiene"  # required for producers: the integrator's id
+write_scope = ["**"]
 mode = "active"                   # active | shadow
-params = { coverage_floor = 75, quality_mode_when_met = true }
+params = { enabled_lanes = "P1, P2, P3, P4, P5, P8", producer_lanes = "P1, P2", janitor_enabled = true, default_branch = "main" }
 # approval record (written by the composer's confirm step)
 approved_by = "shane"
 approved_at = "2026-06-28T21:40:00Z"
 approved_fingerprint = "ao1:9f3c1a2b4d5e"
+```
+
+Classic mode (`--classic-suite`) uses separate jobs:
+
+```toml
+[[job]]
+id = "myskiniq-coverage-ratchet"
+name = "MySkinIQ Coverage Ratchet"
+template = "P1"
+template_version = 2
+phase = "producer"
+merge_authority = false
+schedule = "0 1 * * *"
+write_scope = ["tests/**", "backend/**", "ios/**"]
+hands_off_to = "myskiniq-repo-hygiene"
+mode = "active"
+params = { coverage_floor = 75, quality_mode_when_met = true }
 
 [[job]]
 id = "myskiniq-product-value-loop"
@@ -107,7 +123,7 @@ A manifest is valid only if all of these hold:
 3. **Producers hand off.** Every `producer` has `merge_authority = false` and a `hands_off_to` that names an existing integrator job.
 4. **Consumers exist.** If any producer exists, an integrator must exist. If a janitor exists, an integrator must exist (the janitor depends on it).
 5. **Phase ordering.** Schedules must run in DAG order: producer ≤ integrator ≤ janitor ≤ reflector, by cron hour. (Unparseable cron → ordering check skipped with a note.)
-6. **Known templates.** Every `job.template` is one of P1..P10. (P9, the cross-project approval digest, is fleet-global — installed once and not part of a per-project suite.)
+6. **Known templates.** Every `job.template` is one of P1..P11. (P9, the cross-project approval digest, is fleet-global — installed once and not part of a per-project suite.)
 7. **Unique ids.** Job ids are unique within the suite.
 
 ### Midnight-spanning schedules: `[suite].night_start_hour`

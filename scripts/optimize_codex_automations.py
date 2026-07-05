@@ -282,7 +282,7 @@ REQUIRED_SIDECARS = list(SIDECARS.keys())
 INACTIVE_STATUSES = {"disabled", "archived", "paused", "inactive", "off"}
 
 # --- Fleet / suite constants -------------------------------------------------
-KNOWN_TEMPLATES = {"P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"}
+KNOWN_TEMPLATES = {"P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11"}
 # `custom` is a valid template ONLY for jobs adopted under governance
 # (lifecycle.py adopt): the prompt is externally authored, so the manifest tracks
 # a prompt_hash instead of a template_version. It is not composable via `add`.
@@ -867,11 +867,11 @@ def _validate_suite_jobs(jobs: list[dict], night_start_hour: int) -> list[str]:
         else:
             by_id[jid] = j
 
-    # Rule 6: known templates (P1..P10, or `custom` for adopted bespoke jobs)
+    # Rule 6: known templates (P1..P11, or `custom` for adopted bespoke jobs)
     for j in jobs:
         if j.get("template") not in ADOPTABLE_TEMPLATES:
             errors.append(f"{j.get('id')}: unknown template "
-                          f"{j.get('template')!r} (expected P1..P10 or custom)")
+                          f"{j.get('template')!r} (expected P1..P11 or custom)")
 
     # Rule 1 + 2: at most one merge authority; exactly one when any producer or
     # janitor exists; the authority (if any) must be the integrator; and every

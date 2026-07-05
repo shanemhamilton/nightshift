@@ -5,7 +5,7 @@ A skill that makes recurring AI-agent automations behave like reliable operators
 It does three things:
 
 - **Optimize** existing recurring automations: inject a versioned operating protocol (persistent memory, run ledger, **atomic acquire-or-defer concurrency lock** with a lease, tool preflight, change-detection, failure taxonomy, stop rules, a continuation loop that completes multiple bounded work-units per run, multi-agent execution, structured human-approval queue, **scope-gated safe-merge** closeout), idempotently and with backups.
-- **Compose** new automation suites from an adaptive 9-pattern library (coverage ratchet, product-value loop, repo-hygiene integrator, leftover resolver, collaboration meta-learner, code-simplification, code-security, dev-environment self-reflection, documentation-sync ratchet), wired into a coordinated fleet with exactly one merge authority and de-clustered schedules. Templates are capability-driven: they detect what a project supports and degrade gracefully, never guessing commands. A fleet-global pattern (**P9**) collapses every project's pending human decisions into one daily `~/.codex/DAILY-APPROVALS.md` inbox.
+- **Compose** new automation suites from a project orchestrator (**P11**) that runs the producer/integrator/janitor/reflector lanes under one project lock by default. The older individual adaptive patterns (coverage ratchet, product-value loop, repo-hygiene integrator, leftover resolver, collaboration meta-learner, code-simplification, code-security, dev-environment self-reflection, documentation-sync ratchet) remain available through `--classic-suite` or lifecycle `add`. Templates are capability-driven: they detect what a project supports and degrade gracefully, never guessing commands. A fleet-global pattern (**P9**) collapses every project's pending human decisions into one daily `~/.codex/DAILY-APPROVALS.md` inbox.
 - **Discover** what automations are already installed across every agent.
 
 ## Install
@@ -36,6 +36,7 @@ python3 $SK/discover_agents.py                              # inventory all agen
 python3 $SK/optimize_codex_automations.py                   # audit existing Codex jobs (dry run)
 python3 $SK/optimize_codex_automations.py --apply           # harden them (backs up first)
 python3 $SK/profile_project.py profile <repo> --out suite.toml   # propose a suite for a project
+python3 $SK/profile_project.py profile <repo> --classic-suite --out suite.toml  # separate P1-P10 jobs
 python3 $SK/profile_project.py approve --suite suite.toml        # confirm once
 python3 $SK/scaffold_suite.py --suite suite.toml --install       # materialize runnable jobs
 python3 $SK/optimize_codex_automations.py --fleet suite.toml --require-approved
@@ -44,7 +45,8 @@ python3 $SK/optimize_codex_automations.py --fleet suite.toml --require-approved
 ### Lifecycle — manage one automation over time, on any agent
 
 ```bash
-python3 $SK/lifecycle.py setup  <repo> --agent codex --apply                 # stand up a suite
+python3 $SK/lifecycle.py setup  <repo> --agent codex --apply                 # stand up a P11 orchestrated suite
+python3 $SK/lifecycle.py setup  <repo> --classic-suite --agent codex --apply # legacy separate-job suite
 python3 $SK/lifecycle.py add    --suite suite.toml --pattern P7 --agent codex --apply   # add one job
 python3 $SK/lifecycle.py update --suite suite.toml --id myapp-coverage-ratchet --param coverage_floor=85 --agent codex --apply
 python3 $SK/lifecycle.py remove --suite suite.toml --id myapp-code-security --agent codex --apply           # disable (reversible)

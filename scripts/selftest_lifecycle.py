@@ -118,8 +118,32 @@ def main() -> int:
         codex_home = root / ".codex"
         suite_path = ws / "suite.toml"
 
-        # --- setup (codex) -------------------------------------------------
+        # --- setup default: one project orchestrator -----------------------
+        orch_home = root / ".codex-orchestrator"
+        orch_suite_path = ws / "orchestrator-suite.toml"
+        rc, out = run_lc(["setup", str(ws), "--suite", str(orch_suite_path),
+                          "--agent", "codex", "--apply",
+                          "--home-override", str(orch_home)])
+        check("orchestrated setup exits 0", rc == 0, out)
+        _, orch_jobs = LC.load_suite(orch_suite_path)
+        check("orchestrated setup installs exactly one job", len(orch_jobs) == 1, orch_jobs)
+        orch_job = LC.find_job(orch_jobs, "demo-app-project-orchestrator")
+        check("orchestrated setup uses P11", orch_job is not None
+              and orch_job.get("template") == "P11"
+              and orch_job.get("merge_authority") is True, orch_job)
+        orch_toml = (orch_home / "automations" / "demo-app-project-orchestrator"
+                     / "automation.toml")
+        check("orchestrator prompt renders coordinator body",
+              orch_toml.is_file()
+              and "project night orchestrator (P11" in orch_toml.read_text()
+              and "P1 coverage-and-quality" in orch_toml.read_text(),
+              orch_toml.read_text() if orch_toml.is_file() else "missing")
+        check("orchestrated setup does not install separate coverage job",
+              not (orch_home / "automations" / "demo-app-coverage-ratchet").exists())
+
+        # --- classic setup (codex) -----------------------------------------
         rc, out = run_lc(["setup", str(ws), "--suite", str(suite_path),
+                          "--classic-suite",
                           "--agent", "codex", "--apply",
                           "--home-override", str(codex_home)])
         check("setup exits 0", rc == 0, out)
@@ -200,6 +224,7 @@ def main() -> int:
         # --- claude materialization (native_file, no status field) ---------
         claude_home = root / ".claude"
         rc, out = run_lc(["setup", str(ws), "--suite", str(root / "claude-suite.toml"),
+                          "--classic-suite",
                           "--agent", "claude", "--apply",
                           "--home-override", str(claude_home)])
         check("claude setup exits 0", rc == 0, out)
@@ -216,6 +241,7 @@ def main() -> int:
 
         # --- gemini emits a cron line, never edits cron --------------------
         rc, out = run_lc(["setup", str(ws), "--suite", str(root / "gem-suite.toml"),
+                          "--classic-suite",
                           "--agent", "gemini", "--apply",
                           "--home-override", str(root / ".gemini")])
         check("gemini emits crontab line", "crontab" in out and "gemini -p" in out, out)
@@ -358,6 +384,7 @@ def main() -> int:
 
         agent_suite_path = root / "agent-suite.toml"
         rc, out = run_lc(["setup", str(agent_ws), "--suite", str(agent_suite_path),
+                          "--classic-suite",
                           "--agent", "claude", "--apply",
                           "--home-override", str(claude_agent_home)])
         check("E4 setup --agent claude exits 0", rc == 0, out)
