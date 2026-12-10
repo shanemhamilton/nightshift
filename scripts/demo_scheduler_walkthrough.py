@@ -216,7 +216,8 @@ def main() -> int:
                 finally:
                     cleaning_up = True
                     try:
-                        contender.join(timeout=1)
+                        if contender.ident is not None:
+                            contender.join(timeout=1)
                         if bootstrap_attempted:
                             run(["launchctl", "bootout", f"{domain}/{label}"], check=False)
                             still_loaded = run(["launchctl", "print", f"{domain}/{label}"], check=False)
