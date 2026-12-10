@@ -42,6 +42,8 @@ python3 $SK/scaffold_suite.py --suite suite.toml --install       # materialize r
 python3 $SK/optimize_codex_automations.py --fleet suite.toml --require-approved
 ```
 
+For a disposable macOS runtime proof of the approval gate, overlapping-run deferral, and run ledger, see the [scheduler walkthrough](reference/scheduler-runtime-walkthrough.md).
+
 ### Lifecycle — manage one automation over time, on any agent
 
 ```bash
