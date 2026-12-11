@@ -26,7 +26,9 @@ The installer copies the skill into each agent's skills directory it finds:
 | Gemini CLI | `~/.gemini/skills/automation-optimizer` | external cron + `gemini -p` |
 | Cursor | (no global skills dir — project `.cursor/` only) | cloud (dashboard/API) |
 
-Re-running updates in place and backs up any previous install. Use `--link` to symlink instead of copy (dev mode), `--agents claude,codex` to scope.
+The install directory is always named `automation-optimizer`, even if you rename the checkout. Re-running from the checkout backs up the previous install at that path. Use `--link` to symlink instead of copy (dev mode), `--agents claude,codex` to scope.
+
+If you previously installed the skill as `nightshift` or under another checkout name, run the installer again and verify the canonical path above. Move the old copy or symlink outside the skills directory if you no longer need it.
 
 ## Use
 

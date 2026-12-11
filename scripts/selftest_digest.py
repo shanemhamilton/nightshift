@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import datetime as _dt
 import importlib.util
-import io
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stdout
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -49,10 +49,12 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def run_main(argv: list[str]) -> tuple[int, str]:
-    buf = io.StringIO()
-    with redirect_stdout(buf):
-        rc = AD.main(argv)
-    return rc, buf.getvalue()
+    # --codex-home scopes only Codex. Other agent roots still use the process home.
+    with tempfile.TemporaryDirectory() as test_home:
+        env = {**os.environ, "HOME": test_home, "CODEX_HOME": str(Path(test_home) / ".codex")}
+        proc = subprocess.run([sys.executable, str(HERE / "approval_digest.py"), *argv],
+                              env=env, cwd=test_home, capture_output=True, text=True)
+        return proc.returncode, proc.stdout + (proc.stderr if proc.returncode else "")
 
 
 def make_job(autos: Path, job_id: str, body: str) -> Path:
@@ -153,14 +155,73 @@ def test_round_trip(root: Path) -> None:
         check("round-trip: decision landed in ## Stable decisions",
               "## Stable decisions" in mem_text and "go ahead" in mem_text, mem_text)
 
-    # Fresh digest now shows one fewer pending item.
+    # A real pending item after the archive still belongs in the digest.
+    pending = "Resolved reports still need a retention review"
+    pending_action = "Review the local retention policy"
+    job_path.write_text(
+        src_after + "\n- [ ] archived note\n\n"
+        f"## {pending}\n- risk: medium\n- action: {pending_action}\n"
+        f"- first_seen: {fseen}\n",
+        encoding="utf-8",
+    )
+    archived = job_path.read_text(encoding="utf-8")
+    check("round-trip: archive retains the original action",
+          "- action: git push origin --delete feature/old-thing" in archived, archived)
+
     rc, out2 = run_main(["--codex-home", str(codex_home)])
-    check("round-trip: fresh digest drops resolved item",
-          "Delete the stale feature branch after merge" not in out2, out2)
+    check("round-trip: rendered digest includes exactly one active action",
+          rc == 0 and "1 item(s)" in out2 and out2.count("- action:") == 1
+          and f"- action: {pending_action}" in out2, out2)
+    rc, json_out = run_main(["--json", "--codex-home", str(codex_home)])
+    fresh = json.loads(json_out)
+    check("round-trip: JSON excludes the archive and retains later pending items",
+          rc == 0 and [(item["ask"], item.get("action")) for item in fresh["items"]]
+          == [(pending, pending_action)] and not fresh["malformed"], json_out)
+    check("round-trip: refreshing the digest leaves the source intact",
+          job_path.read_text(encoding="utf-8") == archived)
+
+
+def test_resolve_two_from_one_queue(root: Path) -> None:
+    codex_home = root / "batch home srchash=0123456789ab"
+    selected = {"Review local changelog", "Review local roadmap"}
+    untouched = "Review local roadmap after next sprint"
+    date = _dt.date.today().isoformat()
+    source = make_job(
+        codex_home / "automations", "batch-job",
+        "# Queue\n\n" + "\n".join(
+            f"## {ask}\n- risk: low\n- action: {ask}\n- first_seen: {date}\n"
+            for ask in ("Review local changelog", "Review local roadmap", untouched)
+        ),
+    )
+    rc, _ = run_main(["--write", "--codex-home", str(codex_home)])
+    check("batch: generated the digest", rc == 0)
+    digest = codex_home / "DAILY-APPROVALS.md"
+    lines = digest.read_text(encoding="utf-8").splitlines(keepends=True)
+    should_approve = False
+    for n, line in enumerate(lines):
+        if line.startswith("### "):
+            should_approve = line.split(" — ", 1)[1].split("  `", 1)[0] in selected
+        if should_approve and line == "- [ ] approve\n":
+            lines[n] = "- [x] approve\n"
+    digest.write_text("".join(lines), encoding="utf-8")
+
+    rc, out = run_main(["resolve", "--codex-home", str(codex_home)])
+    check("batch: resolves two decisions from a source path with spaces",
+          rc == 0 and "2 resolved, 0 skipped" in out, out)
+    remaining, _, archive = source.read_text(encoding="utf-8").partition("\n## Resolved\n")
+    check("batch: preserves the longer unselected heading and action",
+          f"## {untouched}\n- risk: low\n- action: {untouched}\n" in remaining
+          and untouched not in archive, remaining)
+    check("batch: records each selected decision in the archive",
+          all(f"## {ask}\n" in archive for ask in selected), archive)
+    memory_path = source.parent / "memory.md"
+    memory = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
+    check("batch: records both stable decisions",
+          all(f"{ask}: approved" in memory for ask in selected), memory)
 
 
 def test_stale_source_refusal(root: Path) -> None:
-    codex_home = root / "stale-home"
+    codex_home = root / "stale home"
     autos = codex_home / "automations"
     today = _dt.date.today()
     fseen = (today - _dt.timedelta(days=1)).isoformat()
@@ -173,8 +234,8 @@ def test_stale_source_refusal(root: Path) -> None:
     digest_text = digest_path.read_text(encoding="utf-8")
 
     # Modify the source AFTER the digest was generated (hash now stale).
-    job_path.write_text(job_path.read_text(encoding="utf-8") + "\n<!-- edited -->\n",
-                        encoding="utf-8")
+    changed_source = job_path.read_bytes() + b"\n<!-- edited -->\n"
+    job_path.write_bytes(changed_source)
 
     edited = digest_text.replace("- [ ] approve", "- [x] approve", 1)
     digest_path.write_text(edited, encoding="utf-8")
@@ -187,8 +248,26 @@ def test_stale_source_refusal(root: Path) -> None:
     check("stale: skip reason mentions source changed",
           "source changed since digest" in out, out)
 
-    src_after = job_path.read_text(encoding="utf-8")
-    check("stale: item NOT moved to Resolved", "## Resolved" not in src_after, src_after)
+    check("stale: leaves the changed source and memory alone",
+          job_path.read_bytes() == changed_source and not (job_path.parent / "memory.md").exists())
+
+
+def test_out_of_scope_source_refusal(root: Path) -> None:
+    codex_home = root / "source-home"
+    job_path = make_job(codex_home / "automations", "source-job",
+                        STRUCTURED_ITEM.format(date=_dt.date.today().isoformat()))
+    source_bytes = job_path.read_bytes()
+    rc, out = run_main(["--write", "--codex-home", str(codex_home)])
+    check("scope: digest generated", rc == 0, out)
+    digest = codex_home / "DAILY-APPROVALS.md"
+    digest.write_text(digest.read_text().replace("- [ ] approve", "- [x] approve", 1))
+
+    rc, out = run_main(["resolve", "--digest", str(digest),
+                        "--codex-home", str(root / "other-home")])
+    check("scope: skips a source outside the selected automation queues",
+          rc == 0 and "0 resolved, 1 skipped" in out, out)
+    check("scope: leaves the source and memory alone",
+          job_path.read_bytes() == source_bytes and not (job_path.parent / "memory.md").exists())
 
 
 def test_classify_table(root: Path) -> None:
@@ -263,8 +342,8 @@ def test_emit_launchd_cron(root: Path) -> None:
     check("emit-cron: starts with 40 6 * * *", out.startswith("40 6 * * *"), out)
 
 
-def test_nonexistent_codex_home() -> None:
-    rc, out = run_main(["--codex-home", "/tmp/nonexistent-xyz-selftest-digest"])
+def test_nonexistent_codex_home(root: Path) -> None:
+    rc, out = run_main(["--codex-home", str(root / "nonexistent-codex-home")])
     check("nonexistent codex-home: exits 0", rc == 0, out)
     check("nonexistent codex-home: prints an empty-ish digest",
           "0 item(s)" in out, out)
@@ -422,11 +501,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         test_round_trip(root)
+        test_resolve_two_from_one_queue(root)
         test_stale_source_refusal(root)
+        test_out_of_scope_source_refusal(root)
         test_classify_table(root)
         test_aging(root)
         test_emit_launchd_cron(root)
-        test_nonexistent_codex_home()
+        test_nonexistent_codex_home(root)
         test_project_from_manifest(root)
         test_project_fallback_full_job_id(root)
         test_write_refreshes_fleet_report_summary(root)

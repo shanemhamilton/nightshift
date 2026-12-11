@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Install and discover Automation Optimizer at the same path regardless of the checkout name.
+- Keep archived decisions out of the approval digest and resolve several selected decisions from one verified queue snapshot.
+- Record a run heartbeat when the managed protocol stops because its fingerprints are unchanged.
+
 ## [0.8.0] — 2026-07-05
 
 ### Added

@@ -32,8 +32,7 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-SKILL_SRC = _HERE.parent                       # the automation-optimizer/ folder
-SKILL_NAME = SKILL_SRC.name
+SKILL_SRC = _HERE.parent
 
 _spec = importlib.util.spec_from_file_location("agent_adapters", _HERE / "agent_adapters.py")
 AA = importlib.util.module_from_spec(_spec)
@@ -84,7 +83,7 @@ def install_one(agent: str, cfg: dict, home: Path, *, link: bool, dry: bool) -> 
         return res
 
     dest_root = expand(skills_dir, home)
-    dest = dest_root / SKILL_NAME
+    dest = dest_root / AA.SKILL_NAME
     res["dest"] = str(dest)
 
     if dry:
@@ -138,7 +137,7 @@ def main(argv: list[str]) -> int:
     agents = args.agents.split(",") if args.agents else list(AA.ADAPTERS)
 
     mode = "DRY RUN" if args.dry_run else ("LINK" if args.link else "COPY")
-    print(f"Installing '{SKILL_NAME}' from {SKILL_SRC}\n  home={home}  mode={mode}\n")
+    print(f"Installing '{AA.SKILL_NAME}' from {SKILL_SRC}\n  home={home}  mode={mode}\n")
 
     results = [install_one(a, AA.ADAPTERS[a], home, link=args.link, dry=args.dry_run)
                for a in agents if a in AA.ADAPTERS]

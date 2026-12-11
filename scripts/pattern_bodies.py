@@ -10,6 +10,8 @@ there is exactly one copy.
 """
 from __future__ import annotations
 
+from agent_adapters import SKILL_NAME
+
 # Per-template defaults so every placeholder resolves even if params are omitted.
 # `max_units` / `max_loops` / `max_changesets` / `max_edits` / `max_docsets` are
 # each pattern's per-run continuation-loop budget: how many bounded units it completes before
@@ -110,9 +112,9 @@ Runs last, alongside P5. Goal: keep THIS agent's instruction files and dev tooli
 4. Bias to no change: at most {max_edits} high-signal changes this run; everything else is a memory note or a tracker ticket, with the reason recorded. Like P5, "use the night well" means scanning more signals thoroughly, NOT making more edits — the low cap is intentional. Never store secret values; reference signals by fingerprint.
 5. Coordinate with P5: interaction-style lessons stay with P5 (memory); environment/config lessons are yours (instructions + approval-queued tooling).""",
 
-"P9": """## Task — cross-project approval digest (P9, reflector, cross-project)
+"P9": f"""## Task — cross-project approval digest (P9, reflector, cross-project)
 Runs last, after every project's reflectors. Goal: collapse all pending human decisions across EVERY automation into one low-effort morning inbox. You hold NO merge authority and edit NO project repo.
-1. Run the deterministic aggregator: `python3 ~/.codex/skills/automation-optimizer/scripts/approval_digest.py --write --notify-macos`. It scans every agent's automations (Codex, Claude, ...), parses each `human-approval.md`, dedupes, ranks by age, buckets safe-to-batch vs needs-judgment, and writes `~/.codex/DAILY-APPROVALS.md`. It is READ-ONLY over the queues — never mutate a project's `human-approval.md` yourself.
+1. Run the deterministic aggregator: `python3 ~/.codex/skills/{SKILL_NAME}/scripts/approval_digest.py --write --notify-macos`. It scans every agent's automations (Codex, Claude, ...), parses each `human-approval.md`, dedupes, ranks by age, buckets safe-to-batch vs needs-judgment, and writes `~/.codex/DAILY-APPROVALS.md`. It is READ-ONLY over the queues — never mutate a project's `human-approval.md` yourself.
 2. Read the generated digest. Sanity-check it against the live queues: confirm the counts match, every item carries an action, and nothing high-risk was mis-bucketed as safe-to-batch. If the script flagged malformed items, leave them under its `Needs cleanup` section — do not guess their risk.
 3. Do NOT approve, merge, deploy, or act on any item — surfacing is your whole job; the human decides. The only writes you make are the digest file and, if configured, a local notification.
 4. External delivery (email/Slack) stays OFF unless the operator has configured a channel AND approved it. If a channel is configured, pass `--channel <name>` and let the script enforce the opt-in; never send externally on your own initiative.
