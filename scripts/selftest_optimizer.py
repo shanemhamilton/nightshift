@@ -15,6 +15,10 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
+import shlex
+import subprocess
+import sys
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -81,6 +85,22 @@ def check_managed_block_shape(root: Path) -> None:
     v4 = OPT.managed_block(str(job_dir), 4)
     check("BLOCK_HISTORY[4] still reproduces 'Protocol version: 4'",
           "Protocol version: 4" in v4)
+
+
+def check_noop_closeout(root: Path) -> None:
+    job_dir = root / "no-op job"
+    job_dir.mkdir()
+    block = OPT.managed_block(str(job_dir))
+    match = re.search(r"`(run_ledger\.py close [^`]+)`", block)
+    check("managed block includes a no-op closeout command", match is not None)
+    if match is None:
+        return
+    script, *args = shlex.split(match.group(1))
+    result = subprocess.run([sys.executable, str(HERE / script), *args],
+                            capture_output=True, text=True)
+    check("generated no-op command writes the heartbeat",
+          result.returncode == 0 and "outcome: no-op" in (job_dir / "last-run.md").read_text(),
+          result.stderr)
 
 
 def check_wellformed_v4(root: Path) -> None:
@@ -246,31 +266,31 @@ def check_customization_is_path_insensitive(root: Path) -> None:
           extra2 == [injected], extra2)
 
 
-def check_v4_upgrades_to_v5(root: Path) -> None:
+def check_v5_upgrades_to_current(root: Path) -> None:
     """A canonical older-version block is recognized as needs-upgrade and apply()
     rewrites it to the current version, preserving the task body, one block only."""
-    job_dir = root / "v4-upgrade"
+    job_dir = root / "v5-upgrade"
     job_dir.mkdir()
     body = "Task body that must survive the upgrade.\n"
-    prompt = OPT.managed_block(str(job_dir), 4) + "\n\n" + body
-    p = _write_job(root, "v4-upgrade", prompt)
+    prompt = OPT.managed_block(str(job_dir), 5) + "\n\n" + body
+    p = _write_job(root, "v5-upgrade", prompt)
     code, detail = OPT.status_of(p, "prompt")
-    check("canonical v4 block -> needs-upgrade", code == "needs-upgrade",
+    check("canonical v5 block -> needs-upgrade", code == "needs-upgrade",
           f"got {code}: {detail}")
     _quiet(OPT.apply, [p], "prompt")
     new_prompt = OPT.parse_prompt(p.read_text(encoding="utf-8"), "prompt") or ""
     check("upgraded prompt now carries the current version",
           f"Protocol version: {OPT.PROTOCOL_VERSION}" in new_prompt)
-    check("exactly one BEGIN marker after v4->v5 upgrade",
+    check("exactly one BEGIN marker after the v5 upgrade",
           new_prompt.count(OPT.BEGIN_MARKER) == 1)
-    check("task body survived the v4->v5 upgrade",
+    check("task body survived the v5 upgrade",
           "Task body that must survive the upgrade." in new_prompt)
     code2, detail2 = OPT.status_of(p, "prompt")
     check("upgraded v4 job is compliant", code2 == "compliant",
           f"got {code2}: {detail2}")
 
 
-def check_customized_v4_migrates_to_v5(root: Path) -> None:
+def check_customized_v4_migrates_to_current(root: Path) -> None:
     """A hand-customized OLDER block refuses auto-upgrade, but --migrate-custom
     upgrades it to the current version AND preserves the custom line verbatim."""
     job_dir = root / "v4-custom"
@@ -302,10 +322,7 @@ def check_install_writes_install_info(home: Path) -> Path:
     rc, _ = _quiet(INSTALL.main, ["--home", str(home), "--agents", "codex"])
     check("install_skill.main() copy install exits 0", rc == 0, rc)
 
-    # The installed dir is named after the skill source folder (repo root name),
-    # which is "automation-optimizer" in dev but "nightshift" in CI (the public
-    # repo checkout) — derive it rather than hardcoding.
-    info_path = (home / ".codex" / "skills" / INSTALL.SKILL_NAME / "INSTALL-INFO.json")
+    info_path = home / ".codex" / "skills" / "automation-optimizer" / "INSTALL-INFO.json"
     check("INSTALL-INFO.json created by copy install", info_path.is_file())
     if info_path.is_file():
         info = json.loads(info_path.read_text(encoding="utf-8"))
@@ -339,6 +356,7 @@ def main() -> int:
         root = Path(td)
 
         check_managed_block_shape(root)
+        check_noop_closeout(root)
         check_wellformed_v4(root)
         check_missing_end_marker(root)
         check_duplicate_block(root)
@@ -351,8 +369,8 @@ def main() -> int:
             root, customized_path,
             "- Custom rule: always ping #eng-oncall before merging.",
         )
-        check_v4_upgrades_to_v5(root)
-        check_customized_v4_migrates_to_v5(root)
+        check_v5_upgrades_to_current(root)
+        check_customized_v4_migrates_to_current(root)
 
     with tempfile.TemporaryDirectory() as td2:
         install_home = Path(td2)

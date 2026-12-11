@@ -18,6 +18,8 @@ caller. `scheduler` drives install policy:
 """
 from __future__ import annotations
 
+SKILL_NAME = "automation-optimizer"
+
 ADAPTERS = {
     "codex": {
         "label": "OpenAI Codex CLI",

@@ -69,6 +69,7 @@ except ModuleNotFoundError:  # pragma: no cover - dev fallback
     tomllib = None
 
 APPROVAL_FILE = "human-approval.md"
+RESOLVED_HEADING = "## Resolved"
 SAFE_RISKS = {"low"}
 JUDGMENT_RISKS = {"medium", "high"}
 # Unknown-risk items only count as "safe to batch" when they clearly match a
@@ -207,19 +208,24 @@ def parse_queue(text: str) -> tuple[list[dict], list[str]]:
     """Parse one human-approval.md into (items, malformed). Tolerant of three
     shapes: the structured format (`## ask` + risk/action/... fields), legacy
     `## <timestamp>` blocks, and bullets under a `## Pending Decisions` container
-    (or `- [ ]` checkboxes). Container headings and bare dates are NOT items."""
+    (or `- [ ]` checkboxes). Container headings, bare dates, and archived
+    `## Resolved` sections are excluded."""
     items: list[dict] = []
     malformed: list[str] = []
     cur: dict | None = None
     in_container = False
+    in_archive = False
+    start = 0
+    lines = text.splitlines()
 
-    def flush():
+    def flush(end: int):
         nonlocal cur
         if cur is None:
             return
         ask = (cur.get("item") or cur.get("candidate") or cur.get("_ask") or "").strip()
         if ask and not _is_none(ask):
             cur["ask"] = ask
+            cur["_span"] = (start, end)
             cur["_explicit_risk"] = "risk" in cur
             cur.setdefault("risk", _infer_risk(cur))
             items.append(cur)
@@ -227,25 +233,36 @@ def parse_queue(text: str) -> tuple[list[dict], list[str]]:
             malformed.append(cur.get("_raw_heading", "<no ask>"))
         cur = None
 
-    for raw in text.splitlines():
+    for i, raw in enumerate(lines):
         line = raw.rstrip()
-        if not line or line.startswith("# ") or line.lower().startswith("format per item"):
+        if line.startswith("# "):
+            flush(i)
+            in_archive = in_container = False
+            continue
+        if not line or line.lower().startswith("format per item"):
             continue
         if line.startswith("## "):
-            flush()
+            flush(i)
             heading = line[3:].strip()
+            in_archive = f"## {heading}" == RESOLVED_HEADING
+            if in_archive:
+                in_container = False
+                continue
             if _is_container(heading):
                 in_container = True
                 continue
             in_container = False
             ask, first_seen = _heading_ask(heading)
+            start = i
             cur = {"_ask": ask, "_raw_heading": heading, "_fields": False}
             if first_seen:
                 cur["first_seen"] = first_seen
             continue
+        if in_archive:
+            continue
         cb = _CHECKBOX.match(line)
         if cb:
-            flush()
+            flush(i)
             items.append({"ask": cb.group(1).strip(), "risk": "unknown",
                           "_explicit_risk": False})
             continue
@@ -260,7 +277,7 @@ def parse_queue(text: str) -> tuple[list[dict], list[str]]:
             if txt and not _is_none(txt):
                 items.append({"ask": txt, "risk": "unknown",
                              "_explicit_risk": False})
-    flush()
+    flush(len(lines))
     return items, malformed
 
 
@@ -496,9 +513,9 @@ def deliver_external(channel: str, digest: str) -> str:
             f"this build; deliver {len(digest)} chars yourself or wire the adapter.")
 
 
-def _sha256_file(path: Path) -> str:
-    """First 12 hex chars of sha256 of a file's current bytes."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+def _source_hash(contents: bytes) -> str:
+    """First 12 hex chars of the SHA-256 of the displayed source snapshot."""
+    return hashlib.sha256(contents).hexdigest()[:12]
 
 
 # --- D3: best-effort project-objectives hook ---------------------------------
@@ -616,7 +633,6 @@ def emit_cron(script_path: Path) -> str:
 
 # --- D1: resolve — apply operator-edited decisions back to source ------------
 
-_ITEM_HEADING = re.compile(r"^### (?:⚠ AGED )?(.+?)  `(ao_[0-9a-f]{8})`\s*$")
 _MARKER = re.compile(
     r"<!--\s*ao:item\s+id=(?P<id>ao_[0-9a-f]{8})\s+src=(?P<src>\S+)\s+"
     r"srchash=(?P<hash>[0-9a-f]{12})\s*-->")
@@ -659,44 +675,12 @@ def _parse_digest_blocks(text: str) -> list[dict]:
     return blocks
 
 
-def _append_resolved(src_text: str, block_heading: str, decision: str, today: _dt.date) -> str:
-    """Remove the resolved item's `### ...` block from src_text and append it
-    under `## Resolved` with the decision + today's date. Best-effort match on
-    the ask text embedded in the heading; if the exact block can't be located,
-    the resolution is still appended (never silently dropped)."""
-    lines = src_text.splitlines()
-    out_lines: list[str] = []
-    removed_block: list[str] = []
-    i = 0
-    found = False
-    while i < len(lines):
-        line = lines[i]
-        if line.startswith("## ") and block_heading and block_heading in line:
-            found = True
-            removed_block.append(line)
-            i += 1
-            while i < len(lines) and not lines[i].startswith("## "):
-                removed_block.append(lines[i])
-                i += 1
-            continue
-        out_lines.append(line)
-        i += 1
-    new_text = "\n".join(out_lines).rstrip() + "\n"
-    resolved_entry = "\n".join(removed_block).strip() if found else block_heading
-    resolved_section = (
-        f"\n## Resolved\n- {today.isoformat()} — {resolved_entry}\n"
-        f"  decision: {decision}\n")
-    if "## Resolved" in new_text:
-        new_text = new_text.rstrip() + "\n" + resolved_section.lstrip("\n")
-    else:
-        new_text = new_text.rstrip() + "\n" + resolved_section
-    return new_text
-
-
-def _append_stable_decision(memory_path: Path, ask: str, decision: str, today: _dt.date) -> None:
+def _append_stable_decisions(memory_path: Path, decisions: list[tuple[str, str]],
+                             today: _dt.date) -> None:
     """Read-modify-write memory.md's `## Stable decisions` section, creating the
     file/section if missing, preserving all existing content."""
-    entry = f"- {today.isoformat()} — {ask}: {decision}\n"
+    entry = "".join(f"- {today.isoformat()} — {ask}: {decision}\n"
+                    for ask, decision in reversed(decisions))
     if not memory_path.is_file():
         memory_path.parent.mkdir(parents=True, exist_ok=True)
         memory_path.write_text(f"## Stable decisions\n{entry}", encoding="utf-8")
@@ -735,62 +719,80 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         return 1
 
     text = digest_path.read_text(encoding="utf-8")
-    # Recover the heading line for each block so we can locate the source block.
-    raw_lines = text.splitlines()
-    headings: list[str] = []
-    cur_heading = None
-    heading_by_marker: dict[str, str] = {}
-    for i, line in enumerate(raw_lines):
-        if line.startswith("### "):
-            cur_heading = line[4:].split("`ao_", 1)[0].strip()
-            hm = _ITEM_HEADING.match(line)
-            ask_only = hm.group(1).split(" — ", 1)[-1] if hm else cur_heading
-            cur_heading = f"## {ask_only}"
-        m = _MARKER.search(line)
-        if m and cur_heading:
-            heading_by_marker[m.group("id")] = cur_heading
+    by_source: dict[Path, list[dict]] = {}
+    for block in _parse_digest_blocks(text):
+        marker = block.get("marker")
+        if marker and (block["checked"] or block["decision"]):
+            by_source.setdefault(Path(marker["src"]), []).append(block)
 
-    blocks = _parse_digest_blocks(text)
+    project_index = build_project_index(args.codex_home)
+    projects_by_source = {path.resolve(): project for _, project, _, path
+                          in iter_queue_files(args.codex_home, project_index)}
     today = _dt.date.today()
     resolved_n = 0
     skipped: list[tuple[str, str]] = []
 
-    for block in blocks:
-        marker = block.get("marker")
-        if not marker:
-            continue
-        checked = block.get("checked")
-        decision = block.get("decision")
-        if not checked and not decision:
-            continue  # never act on an unchecked item with no decision
-        item_id_ = marker["id"]
-        src_path = Path(marker["src"])
-        expected_hash = marker["hash"]
-
-        if not src_path.is_file():
-            skipped.append((item_id_, f"source missing: {src_path}"))
-            continue
-        current_hash = _sha256_file(src_path)
-        if current_hash != expected_hash:
-            skipped.append((item_id_, f"source changed since digest: {src_path}"))
+    for src_path, blocks in by_source.items():
+        project = projects_by_source.get(src_path)
+        try:
+            if project is None:
+                raise ValueError("source is outside the current approval queues")
+            snapshot = src_path.read_bytes()
+            src_text = snapshot.decode("utf-8")
+        except (OSError, ValueError) as exc:
+            skipped.extend((block["marker"]["id"], f"{src_path}: {exc}") for block in blocks)
             continue
 
-        decision_text = decision or "approved"
-        block_heading = heading_by_marker.get(item_id_, "")
-        ask_text = block_heading[3:].strip() if block_heading.startswith("## ") else block_heading
+        src_hash = _source_hash(snapshot)
+        items, _ = parse_queue(src_text)
+        # The digest keeps the oldest entry if a decision appears more than once.
+        current_items = {}
+        for item in sorted(items, key=lambda item: item.get("first_seen", "9")):
+            if not _is_incomplete(item):
+                current_items.setdefault(item_id(project, item["ask"]), item)
+        decisions = []
+        for block in blocks:
+            marker = block["marker"]
+            iid = marker["id"]
+            if marker["hash"] != src_hash:
+                skipped.append((iid, f"source changed since digest: {src_path}"))
+                continue
+            item = current_items.pop(iid, None)
+            if item is None:
+                skipped.append((iid, f"pending item not found: {src_path}"))
+                continue
+            decisions.append((iid, item, block["decision"] or "approved"))
+        if not decisions:
+            continue
 
-        src_text = src_path.read_text(encoding="utf-8")
-        new_src_text = _append_resolved(src_text, block_heading, decision_text, today)
-        src_path.write_text(new_src_text, encoding="utf-8")
+        original = src_text.splitlines(keepends=True)
+        remaining = original.copy()
+        archive = []
+        for _, item, decision in sorted(decisions, key=lambda entry: entry[1]["_span"], reverse=True):
+            start, end = item["_span"]
+            original_item = "".join(original[start:end]).rstrip("\r\n")
+            archive.append(f"- {today.isoformat()} — {original_item}\n  decision: {decision}\n")
+            del remaining[start:end]
+        remaining_text = "".join(remaining)
+        if remaining_text and not remaining_text.endswith("\n\n"):
+            remaining_text += "\n" if remaining_text.endswith("\n") else "\n\n"
+        new_src_text = remaining_text + RESOLVED_HEADING + "\n" + "\n".join(reversed(archive))
+        try:
+            if src_path.read_bytes() != snapshot:
+                raise ValueError("source changed since digest")
+            src_path.write_text(new_src_text, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            skipped.extend((iid, f"{exc}: {src_path}") for iid, _, _ in decisions)
+            continue
 
         memory_path = src_path.parent / "memory.md"
-        _append_stable_decision(memory_path, ask_text, decision_text, today)
-
-        resolved_n += 1
+        _append_stable_decisions(memory_path, [(item["ask"], decision)
+                                              for _, item, decision in decisions], today)
+        resolved_n += len(decisions)
 
     print(f"resolve: {resolved_n} resolved, {len(skipped)} skipped")
     if skipped:
-        print("\nSkipped (source changed since digest):")
+        print("\nSkipped:")
         for item_id_, reason in skipped:
             print(f"  - {item_id_}: {reason}")
     return 0
@@ -843,11 +845,12 @@ def main(argv: list[str]) -> int:
     project_index = build_project_index(args.codex_home)
     for agent, project, job_id, path in iter_queue_files(args.codex_home, project_index):
         try:
-            parsed, bad = parse_queue(path.read_text(encoding="utf-8"))
-        except OSError as e:
+            snapshot = path.read_bytes()
+            parsed, bad = parse_queue(snapshot.decode("utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
             malformed.append((job_id, f"unreadable: {e}"))
             continue
-        srchash = _sha256_file(path)
+        srchash = _source_hash(snapshot)
         obj_line = objectives_line(agent, job_id, path)
         for it in parsed:
             it.update({"project": project, "agent": agent, "source": job_id,
@@ -875,7 +878,7 @@ def main(argv: list[str]) -> int:
     if args.json:
         for it in items:
             for k in ("_ask", "_raw_heading", "_fields", "_srcpath", "_srchash",
-                     "_explicit_risk", "_objectives"):
+                     "_explicit_risk", "_objectives", "_span"):
                 it.pop(k, None)
         print(json.dumps({"date": today.isoformat(), "items": items,
                           "malformed": malformed}, indent=2))

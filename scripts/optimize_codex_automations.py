@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -54,7 +55,7 @@ except ModuleNotFoundError:  # pragma: no cover
 # Matches the live convention: "## Automation Optimizer Protocol" ... "Protocol
 # version: N" ... "## End Automation Optimizer Protocol", with sidecars at the
 # JOB ROOT (not a state/ subfolder). State-file paths are absolute, per job.
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 BEGIN_MARKER = "## Automation Optimizer Protocol"
 END_MARKER = "## End Automation Optimizer Protocol"
 PROTOCOL_VERSION_RE = re.compile(r"Protocol version:\s*(\d+)")
@@ -77,8 +78,8 @@ SIDECAR_DIRS = ["runs"]
 
 
 # Canonical block bodies, keyed by protocol version. Each template is formatted
-# with {d} (the job's absolute directory, no trailing slash), {lock_file}, and
-# {budget} — never with a bare f-string, so old versions stay reproducible even
+# with {d} (the job directory, no trailing slash), its shell-quoted form {d_shell},
+# {lock_file}, and {budget}, so old versions stay reproducible even
 # after PROTOCOL_VERSION advances (needed for customization-preserving upgrades).
 BLOCK_HISTORY: dict[int, str] = {
     4: """## Automation Optimizer Protocol
@@ -233,13 +234,20 @@ Evidence and closeout:
 }
 
 
+BLOCK_HISTORY[6] = BLOCK_HISTORY[5].replace("Protocol version: 5", "Protocol version: 6").replace(
+    "run_ledger.py close {d} --outcome no-op --units 0 --stop-reason no-op",
+    "run_ledger.py close {d_shell} --outcome no-op --units 0 --stop-reason no-op --failure-class none",
+)
+
+
 def managed_block(job_dir: str, version: int = PROTOCOL_VERSION) -> str:
     """The canonical protocol block for `version`, with this job's absolute
     state-file paths. Raises KeyError if `version` has no known template —
     callers that upgrade should only ever request PROTOCOL_VERSION."""
     d = job_dir.rstrip("/")
     template = BLOCK_HISTORY[version]
-    return template.format(d=d, lock_file=LOCK_FILE, budget=DEFAULT_RUN_UNIT_BUDGET)
+    return template.format(d=d, d_shell=shlex.quote(d), lock_file=LOCK_FILE,
+                           budget=DEFAULT_RUN_UNIT_BUDGET)
 
 
 # --- Sidecar templates (created at the job root) -----------------------------
