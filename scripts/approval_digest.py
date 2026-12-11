@@ -633,8 +633,9 @@ def emit_cron(script_path: Path) -> str:
 
 # --- D1: resolve — apply operator-edited decisions back to source ------------
 
+# The path is printed literally. The final hash field and comment close delimit it.
 _MARKER = re.compile(
-    r"<!--\s*ao:item\s+id=(?P<id>ao_[0-9a-f]{8})\s+src=(?P<src>\S+)\s+"
+    r"\s*<!--\s*ao:item\s+id=(?P<id>ao_[0-9a-f]{8})\s+src=(?P<src>.+?)\s+"
     r"srchash=(?P<hash>[0-9a-f]{12})\s*-->")
 _CHECKED = re.compile(r"^- \[[xX]\]\s*approve\s*$")
 _DECISION_LINE = re.compile(r"^decision:\s*(.+)$", re.I)
@@ -667,7 +668,7 @@ def _parse_digest_blocks(text: str) -> list[dict]:
         if dm:
             cur["decision"] = dm.group(1).strip()
             continue
-        mm = _MARKER.search(line)
+        mm = _MARKER.fullmatch(line)
         if mm:
             cur["marker"] = mm.groupdict()
     if cur:

@@ -182,7 +182,7 @@ def test_round_trip(root: Path) -> None:
 
 
 def test_resolve_two_from_one_queue(root: Path) -> None:
-    codex_home = root / "batch-home"
+    codex_home = root / "batch home srchash=0123456789ab"
     selected = {"Review local changelog", "Review local roadmap"}
     untouched = "Review local roadmap after next sprint"
     date = _dt.date.today().isoformat()
@@ -206,21 +206,22 @@ def test_resolve_two_from_one_queue(root: Path) -> None:
     digest.write_text("".join(lines), encoding="utf-8")
 
     rc, out = run_main(["resolve", "--codex-home", str(codex_home)])
-    check("batch: resolves two decisions from the same verified source",
+    check("batch: resolves two decisions from a source path with spaces",
           rc == 0 and "2 resolved, 0 skipped" in out, out)
-    remaining, archive = source.read_text(encoding="utf-8").split("## Resolved", 1)
+    remaining, _, archive = source.read_text(encoding="utf-8").partition("\n## Resolved\n")
     check("batch: preserves the longer unselected heading and action",
           f"## {untouched}\n- risk: low\n- action: {untouched}\n" in remaining
           and untouched not in archive, remaining)
     check("batch: records each selected decision in the archive",
           all(f"## {ask}\n" in archive for ask in selected), archive)
-    memory = (source.parent / "memory.md").read_text(encoding="utf-8")
+    memory_path = source.parent / "memory.md"
+    memory = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
     check("batch: records both stable decisions",
           all(f"{ask}: approved" in memory for ask in selected), memory)
 
 
 def test_stale_source_refusal(root: Path) -> None:
-    codex_home = root / "stale-home"
+    codex_home = root / "stale home"
     autos = codex_home / "automations"
     today = _dt.date.today()
     fseen = (today - _dt.timedelta(days=1)).isoformat()
@@ -233,8 +234,8 @@ def test_stale_source_refusal(root: Path) -> None:
     digest_text = digest_path.read_text(encoding="utf-8")
 
     # Modify the source AFTER the digest was generated (hash now stale).
-    job_path.write_text(job_path.read_text(encoding="utf-8") + "\n<!-- edited -->\n",
-                        encoding="utf-8")
+    changed_source = job_path.read_bytes() + b"\n<!-- edited -->\n"
+    job_path.write_bytes(changed_source)
 
     edited = digest_text.replace("- [ ] approve", "- [x] approve", 1)
     digest_path.write_text(edited, encoding="utf-8")
@@ -247,8 +248,8 @@ def test_stale_source_refusal(root: Path) -> None:
     check("stale: skip reason mentions source changed",
           "source changed since digest" in out, out)
 
-    src_after = job_path.read_text(encoding="utf-8")
-    check("stale: item NOT moved to Resolved", "## Resolved" not in src_after, src_after)
+    check("stale: leaves the changed source and memory alone",
+          job_path.read_bytes() == changed_source and not (job_path.parent / "memory.md").exists())
 
 
 def test_out_of_scope_source_refusal(root: Path) -> None:
