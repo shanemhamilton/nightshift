@@ -156,7 +156,13 @@ def rrule_to_cron(rrule: str) -> str:
     return _FALLBACK_CRON
 
 
-_HAIKU_RE = re.compile(r"haiku", re.IGNORECASE)
+_CLAUDE_RE = re.compile(r"^(claude-|haiku|sonnet|opus)", re.IGNORECASE)
+
+
+def model_key(model: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+        raise ValueError(f"invalid model name: {model!r}")
+    return "claude_model" if _CLAUDE_RE.search(model) else "model"
 
 
 def emit_codex_toml(job: dict, prompt: str, cwd: str, model: str | None,
@@ -165,15 +171,15 @@ def emit_codex_toml(job: dict, prompt: str, cwd: str, model: str | None,
 
     model precedence:            `model` PARAMETER > job.get("model") > DEFAULTS[template].get("model")
     reasoning_effort precedence: job.get("reasoning_effort") > DEFAULTS[template].get("reasoning_effort")
-    Never emits a Haiku-class model (Sonnet is the floor) — raises ValueError instead.
+    Keep Claude model identifiers out of the Codex registry.
     """
     if "'''" in prompt:  # literal triple-quote can't contain '''
         raise ValueError(f"{job.get('id')}: prompt contains ''' and can't be emitted")
     name = naming.display_name(job, project)
     defaults = DEFAULTS.get(job["template"], {})
     resolved_model = model or job.get("model") or defaults.get("model")
-    if resolved_model and _HAIKU_RE.search(resolved_model):
-        raise ValueError(f"{job['id']}: refusing to emit a Haiku-class model ({resolved_model})")
+    if resolved_model and model_key(resolved_model) == "claude_model":
+        raise ValueError(f"{job['id']}: Codex cannot run a Claude model ({resolved_model})")
     resolved_effort = job.get("reasoning_effort") or defaults.get("reasoning_effort")
     schedule = job.get("schedule", "")
     warning = cron_unsupported(schedule)
@@ -208,7 +214,16 @@ def _skill_md(job: dict, prompt: str, project: str | None = None) -> str:
     name = naming.display_name(job, project)
     desc = (f"Recurring {job['template']} automation ({job.get('phase','?')}). "
             f"Cadence set via the Claude scheduler.")
-    return (f"---\nname: {job['id']}\ndescription: {desc}\n---\n\n"
+    defaults = DEFAULTS.get(job["template"], {})
+    model = job.get("claude_model") or defaults.get("claude_model")
+    route = ""
+    if model:
+        if model_key(model) != "claude_model":
+            raise ValueError(f"invalid Claude model: {model!r}")
+        route = f"model: {model}\n"
+        if job["template"] == "P11":
+            route += f"effort: {defaults['reasoning_effort']}\n"
+    return (f"---\nname: {job['id']}\ndescription: {desc}\n{route}---\n\n"
             f"# {name}\n\n{prompt}\n")
 
 
@@ -261,6 +276,8 @@ def materialize(agent: str, job: dict, *, cwd: str, model: str | None = None,
     if agent == "claude":
         job_dir = root / jid
         prompt = build_prompt(job, str(job_dir))
+        if model:
+            job = dict(job, claude_model=model)
         text = _skill_md(job, prompt, project)
         if apply:
             job_dir.mkdir(parents=True, exist_ok=True)

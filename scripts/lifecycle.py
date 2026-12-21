@@ -103,7 +103,17 @@ def targets(agent: str) -> list[str]:
     return ALL_AGENTS if agent == "all" else [agent]
 
 
-def materialize_job(agents: list[str], job: dict, *, cwd: str, model: str | None,
+def remember_model(job: dict, agents: list[str], model: str | None) -> None:
+    """Keep a provider override across later schedule-only updates."""
+    if model:
+        key = MAT.model_key(model)
+        provider = "claude" if key == "claude_model" else "codex"
+        if provider not in agents and ("codex" in agents or "claude" in agents):
+            raise ValueError(f"{model} requires --agent {provider}")
+        job[key] = model
+
+
+def materialize_job(agents: list[str], job: dict, *, cwd: str,
                     apply: bool, home_override: str | None,
                     project: str | None = None) -> None:
     """Materialize one job onto each agent, enforcing one real merge authority."""
@@ -113,7 +123,7 @@ def materialize_job(agents: list[str], job: dict, *, cwd: str, model: str | None
         j = dict(job)
         if j.get("merge_authority") and agent != merge_agent:
             j["mode"] = "shadow"  # cross-agent guard: only one active integrator
-        res = MAT.materialize(agent, j, cwd=cwd, model=model, apply=apply,
+        res = MAT.materialize(agent, j, cwd=cwd, apply=apply,
                               home_override=home_override, project=project)
         _report(agent, name, res)
 
@@ -174,6 +184,8 @@ def cmd_setup(args) -> int:
         print("\nProposed suite is not internally consistent; not installing.")
         return 1
     agent = args.agent or "codex"
+    for job in jobs:
+        remember_model(job, targets(agent), args.model)
     if args.suite:
         suite_path = Path(args.suite).expanduser()
     elif args.local:
@@ -192,7 +204,7 @@ def cmd_setup(args) -> int:
     print(f"\nWrote {suite_path}. Materializing {len(jobs)} job(s):")
     for j in jobs:
         materialize_job(targets(agent), j, cwd=suite["workspace"],
-                        model=args.model, apply=True, home_override=args.home_override,
+                        apply=True, home_override=args.home_override,
                         project=suite.get("project"))
     scaffolded = PP.scaffold_project_queue(Path(suite["workspace"]), suite["project"])
     if scaffolded:
@@ -226,6 +238,8 @@ def cmd_add(args) -> int:
     if cand.get("phase") == "producer":
         _auto_assign_integrator(cand, jobs)
     cand.setdefault("params", {}).update(parse_params(args.param))
+    agent = args.agent or "codex"
+    remember_model(cand, targets(agent), args.model)
     jobs.append(cand)
     if validate(suite, jobs) != 0:
         print("\nAdding this job breaks the fleet; not written.")
@@ -234,12 +248,11 @@ def cmd_add(args) -> int:
         print(f"\nDry run. Re-run with --apply to add '{cand['id']}' "
               f"({args.pattern}) and install it.")
         return 0
-    agent = args.agent or "codex"
     cand["agents"] = targets(agent)
     stamp_approval(cand, args.by)
     save_suite(suite_path, suite, jobs, header="# Job added by lifecycle.py add.")
     print(f"\nAdded '{cand['id']}'. Materializing:")
-    materialize_job(targets(agent), cand, cwd=workspace, model=args.model,
+    materialize_job(targets(agent), cand, cwd=workspace,
                     apply=True, home_override=args.home_override,
                     project=project)
     return 0
@@ -261,8 +274,8 @@ def cmd_update(args) -> int:
         job["write_scope"] = args.scope
     if args.mode:
         job["mode"] = args.mode
-    if args.model:
-        job["model"] = args.model
+    agents = targets(args.agent) if args.agent else job.get("agents") or ["codex"]
+    remember_model(job, agents, args.model)
     if args.param:
         job.setdefault("params", {}).update(parse_params(args.param))
     stale = job.get("approved_fingerprint") != PP.compute_fingerprint(job)
@@ -275,15 +288,12 @@ def cmd_update(args) -> int:
               f"'{args.id}'.")
         return 0
     if args.agent:
-        agents = targets(args.agent)
         job["agents"] = agents
-    else:
-        agents = job.get("agents") or ["codex"]
     stamp_approval(job, args.by)
     save_suite(suite_path, suite, jobs, header="# Job updated by lifecycle.py update.")
     workspace = suite.get("workspace", ".")
     print(f"\nUpdated '{args.id}'. Re-materializing:")
-    materialize_job(agents, job, cwd=workspace, model=args.model,
+    materialize_job(agents, job, cwd=workspace,
                     apply=True, home_override=args.home_override,
                     project=suite.get("project"))
     return 0
@@ -503,7 +513,11 @@ def main(argv: list[str]) -> int:
     d.set_defaults(func=cmd_adopt)
 
     args = ap.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        return 2
 
 
 if __name__ == "__main__":

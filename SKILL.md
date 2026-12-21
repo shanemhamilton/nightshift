@@ -130,6 +130,7 @@ Job ids are **project-scoped** (`<project-slug>-<pattern>`) so the same suite in
 - **Exactly one merge authority across agents, not just within one.** When the same suite targets multiple agents, only the designated merge agent runs an active integrator; every other agent's integrator is forced to `shadow`.
 - Never store secrets, full logs, screenshots, personal data, or large dumps in automation memory — store fingerprints and metrics only.
 - Treat memory as a hint, not proof. Every run re-checks live repo, tracker, tool, and environment state before acting (this is enforced by the change-detection contract item).
+- Keep P11 coordination lean. Verify the active subscription model and effort. Start with Luna or Haiku 5.5 at medium, use compact plans and short handoffs, and reserve stronger models for difficult decisions and fresh independent review. Honor explicit overrides.
 - Own unclear work. Reconstruct intent from tickets, PRs, history and tests. Verify the gap, record acceptance criteria and take the smallest authorized step. Preserve human work, retain follow-up across runs and escalate only decisions requiring human authority with a recommendation.
 - Prefer updating existing tracker items over creating duplicates.
 - Prefer agentic execution for non-trivial work: separate inventory, implementation, verification/review, and integration responsibilities when the tool supports subagents.

@@ -48,7 +48,7 @@ except ModuleNotFoundError:  # pragma: no cover
     except ModuleNotFoundError:
         sys.exit("Needs Python 3.11+ (tomllib) or `pip install tomli`.")
 
-TEMPLATE_VERSION = 4
+TEMPLATE_VERSION = 5
 
 # Phase schedules (cron) — keep producer < integrator < janitor < reflector.
 PHASE_SCHEDULE = {

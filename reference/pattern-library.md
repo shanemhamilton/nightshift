@@ -180,16 +180,10 @@ Each template may carry an optional `reasoning_effort` default in `pattern_bodie
 
 - **P3** (integrator, sole merge authority) and **P7** (security sweep) → `"high"`. Both carry judgment-heavy classification (merge safety, severity triage) where a wrong call is costly.
 - **P9** (cross-project digest) and **P10** (docs-sync) → `"low"`. Both are mechanical/deterministic — P9 wraps a script and surfaces its output, P10 grounds every edit in verified code.
-- **P11** (project orchestrator) → `"high"`. It owns cross-lane prioritization and merge classification for the whole project run.
-- **All other patterns** (P1, P2, P4, P5, P6, P8) → unset. No `reasoning_effort` key is added, so the CLI/job default applies and no line is emitted in the `.toml`.
+- **P11** (project orchestrator) uses medium effort with `gpt-6-luna` on Codex. Claude’s skill requests `claude-haiku-5-5` at medium. Check what the host actually runs. See [model routing](../README.md#how-does-nightshift-choose-a-model) for escalation and independent review.
+- Patterns without a configured effort inherit the host setting.
 
-**Precedence** (highest wins):
-- `model`: the `model` **parameter** passed to `emit_codex_toml` > `job.get("model")` > `DEFAULTS[template].get("model")`. No pattern sets a `model` default — model selection is left to the CLI/job unless a job explicitly overrides it.
-- `reasoning_effort`: `job.get("reasoning_effort")` > `DEFAULTS[template].get("reasoning_effort")`.
-
-**Never-Haiku rule:** after resolving the model, `emit_codex_toml` raises `ValueError` if it matches `/haiku/i`, case-insensitively — Sonnet is the floor for every emitted automation, regardless of where the model value came from (parameter, job, or default).
-
----
+Codex resolves the explicit model argument, then the job’s `model`, then the template default. Job `reasoning_effort` overrides the Codex template. Claude uses a separate `claude_model` field. Lifecycle commands save provider overrides for subsequent updates. In multi-agent suites an override targets only its provider.
 
 ## How they compose
 
