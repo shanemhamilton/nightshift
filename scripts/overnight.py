@@ -187,11 +187,28 @@ def run_plan(repo: Path) -> dict[str, Any]:
     return report
 
 
+def compact_plan(report: dict[str, Any]) -> dict[str, Any]:
+    """Keep actionable P11 fields while dropping verbose API metadata."""
+    return {
+        "repo": report["repo"],
+        "resumptions": report["resumptions"],
+        "ready_beads": report["ready_beads"],
+        "pull_requests": [{key: pr[key] for key in (
+            "number", "title", "headRefName", "headRefOid", "candidate_reason",
+            "ownership", "local_head_matches") if key in pr} for pr in report["pull_requests"]],
+        "branch_ownership": "Unverified. Investigate before acting.",
+        "local_branches": [{k: v for k, v in branch.items() if k != "ownership"}
+                           for branch in report["local_branches"]],
+        "offline": report["offline"],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     plan = sub.add_parser("plan", help="read-only ready work, PRs, branches and resume links")
     plan.add_argument("--repo", required=True, type=Path)
+    plan.add_argument("--compact", action="store_true", help="emit a concise P11 plan")
     remember_cmd = sub.add_parser("remember", help="store a durable per-Bead resume pointer")
     remember_cmd.add_argument("--repo", required=True, type=Path)
     remember_cmd.add_argument("--id", required=True)
@@ -217,6 +234,9 @@ def main(argv: list[str] | None = None) -> int:
             result = {"id": args.id, "forgotten": existed}
         else:
             result = run_plan(args.repo)
+            if args.compact:
+                print(json.dumps(compact_plan(result), ensure_ascii=False, separators=(",", ":")))
+                return 0
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (OSError, RuntimeError, ValueError) as exc:

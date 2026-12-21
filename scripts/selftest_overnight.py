@@ -83,6 +83,17 @@ def test_plan_offline_and_candidate_dedupe(root: Path) -> None:
     assert report["pull_requests"][2]["candidate_reason"] == "open PR"
     assert report["local_branches"][1]["current"] is True
     assert not report["offline"]
+    detailed = json.dumps(report, ensure_ascii=False, indent=2)
+    compact = json.dumps(overnight.compact_plan(report), ensure_ascii=False, separators=(",", ":"))
+    compact_obj = json.loads(compact)
+    assert len(compact) < len(detailed)
+    assert [item["id"] for item in compact_obj["ready_beads"]] == ["NS-1"]
+    assert compact_obj["resumptions"] == report["resumptions"]
+    assert compact_obj["local_branches"][1]["saved_ticket_ids"] == ["NS-2", "NS-5"]
+    assert compact_obj["branch_ownership"].startswith("Unverified")
+    assert compact_obj["offline"] == report["offline"]
+    assert compact_obj["pull_requests"][1]["headRefName"] == report["pull_requests"][1]["headRefName"]
+    assert "author" not in compact_obj["pull_requests"][0] and "url" not in compact_obj["pull_requests"][0]
 
     with patch.object(overnight, "git", return_value=str(root / "common")), \
          patch.object(overnight, "ready_beads", return_value=ready[:1]), \

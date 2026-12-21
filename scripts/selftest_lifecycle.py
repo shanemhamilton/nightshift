@@ -148,7 +148,35 @@ def main() -> int:
         check("orchestrated setup does not install separate coverage job",
               not (orch_home / "automations" / "demo-app-coverage-ratchet").exists())
 
-        prompt = LC.tomllib.loads(orch_toml.read_text())["prompt"]
+        config = LC.tomllib.loads(orch_toml.read_text())
+        prompt = config["prompt"]
+        check("Codex P11 starts on Luna medium",
+              (config["model"], config["reasoning_effort"]) == ("gpt-6-luna", "medium"))
+        check("P11 reduces context and preserves independent review",
+              all(token in prompt for token in ("--compact", "two failed attempts", "no paid fallback",
+                  "fresh independent stronger reviewer", "Keep raw logs out")))
+        routed = dict(orch_job, model="gpt-6-sol", reasoning_effort="high")
+        custom = LC.tomllib.loads(LC.MAT.emit_codex_toml(routed, prompt, str(ws), "gpt-6.3-astra"))
+        check("explicit model and job effort override defaults",
+              (custom["model"], custom["reasoning_effort"]) == ("gpt-6.3-astra", "high"))
+        skill = LC.MAT._skill_md(routed, prompt).split("---")[1]
+        check("Claude P11 requests Haiku 5.5 medium independently of Codex",
+              "model: claude-haiku-5-5" in skill and "effort: medium" in skill)
+        mixed = dict(orch_job)
+        LC.remember_model(mixed, ["codex", "claude"], "sonnet")
+        LC.remember_model(mixed, ["codex", "claude"], "gpt-6-sol")
+        check("mixed suites keep separate provider choices",
+              mixed["model"] == "gpt-6-sol" and mixed["claude_model"] == "sonnet")
+        for host, override in [("claude", "sonnet"), ("codex", "gpt-6-sol")]:
+            path = root / f"override-{host}.toml"
+            home = root / f"override-{host}"
+            opts = ["--suite", str(path), "--apply", "--home-override", str(home)]
+            rc, out = run_lc(["setup", str(ws), "--agent", host, "--model", override, *opts])
+            check(f"{host} setup accepts model", rc == 0, out)
+            rc, out = run_lc(["update", "--id", orch_job["id"], "--schedule", "0 1 * * *", *opts])
+            file = (home / "scheduled-tasks" / orch_job["id"] / "SKILL.md" if host == "claude"
+                    else home / "automations" / orch_job["id"] / "automation.toml")
+            check(f"{host} model survives schedule update", rc == 0 and override in file.read_text(), out)
         check("P11 recovers work and requires independent proof before delivery",
               all(token in prompt for token in ("overnight.py plan", "verify_candidate.py",
                   "run_lock.py reserve", "After a verified merge", "--item", "bd update")))
@@ -289,7 +317,7 @@ def main() -> int:
                           "--home-override", str(root / ".gemini")])
         check("gemini emits crontab line", "crontab" in out and "gemini -p" in out, out)
 
-        # --- reasoning_effort defaults + never-Haiku guard (C10) -----------
+        # --- reasoning_effort defaults + provider guard (C10) -----------
         # demo-app-code-security (P7) was purged above, so build the job dict
         # directly rather than looking it up in the (now-pruned) manifest.
         p7_job = {"id": "demo-app-code-security", "template": "P7", "phase": "producer",
@@ -322,10 +350,10 @@ def main() -> int:
         haiku_prompt = LC.MAT.build_prompt(haiku_job, str(autos / haiku_job["id"]))
         try:
             LC.MAT.emit_codex_toml(haiku_job, haiku_prompt, str(ws), None)
-            check("emit_codex_toml refuses a Haiku-class model", False,
+            check("emit_codex_toml keeps Claude model IDs out of Codex", False,
                   "expected ValueError, none raised")
         except ValueError as e:
-            check("emit_codex_toml refuses a Haiku-class model",
+            check("emit_codex_toml keeps Claude model IDs out of Codex",
                   "haiku" in str(e).lower(), str(e))
 
         # --- project-queue scaffold: setup creates it, format is correct ---
