@@ -293,11 +293,12 @@ def _next_counters(
 def cmd_close(args: argparse.Namespace) -> int:
     job_dir = Path(args.job_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
-    now = _utcnow()
+    with state_schema.ledger_lock(job_dir, writing=True):
+        now = _utcnow()
 
-    runtime_s = _compute_runtime_s(job_dir, now)
-    record = _build_record(args, now, runtime_s)
-    _write_run_files(job_dir, record, args.notes or "", now)
+        runtime_s = _compute_runtime_s(job_dir, now)
+        record = _build_record(args, now, runtime_s)
+        _write_run_files(job_dir, record, args.notes or "", now)
     _remove_run_start(job_dir)
 
     prev_failures, prev_last_success = _read_counters(job_dir)

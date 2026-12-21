@@ -17,7 +17,10 @@ small (scalars + flat lists only).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
+import os
 from pathlib import Path
 
 # --- Canonical schema ---------------------------------------------------------
@@ -41,6 +44,17 @@ INT_FIELDS = {"units_completed", "runtime_s"}
 
 TEMPLATE_HEADER = "# Last run"
 FRONTMATTER_DELIM = "---"
+
+
+@contextmanager
+def ledger_lock(job_dir: Path, *, writing: bool):
+    """Coordinate timestamp assignment and report snapshots without creating lock files."""
+    fd = os.open(job_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
 
 
 def blank_record() -> dict:

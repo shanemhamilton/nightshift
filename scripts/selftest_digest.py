@@ -12,6 +12,8 @@ Run: python3 scripts/selftest_digest.py   (exit 0 = all pass)
 from __future__ import annotations
 
 import datetime as _dt
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import importlib.util
 import json
 import os
@@ -498,6 +500,37 @@ def test_reserved_suites_dir_not_a_job(root: Path) -> None:
           "suites/human-approval.md" not in digest_text, digest_text)
 
 
+def test_closeout_during_report(root: Path) -> None:
+    home = root / "overlap"
+    job = make_job(home / "automations", "overlap", "").parent
+    ledger = _load("overlap_ledger", "run_ledger.py")
+    original_write = ledger._write_run_files
+    original_lock = AD.FR.state_schema.ledger_lock
+    started, reading = Event(), Event()
+
+    def paused_write(*args):
+        started.set()
+        assert reading.wait(5)
+        original_write(*args)
+
+    def reader(*args, **kwargs):
+        reading.set()
+        return original_lock(*args, **kwargs)
+
+    item = {"id": "fixture", "stage": "closed", "summary": "Concurrent outcome", "evidence": "verified"}
+    with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+         mock.patch.object(ledger, "_write_run_files", paused_write), \
+         mock.patch.object(AD.FR.state_schema, "ledger_lock", reader), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(ledger.main, ["close", str(job), "--outcome", "success", "--units", "1",
+                                         "--failure-class", "none", "--stop-reason", "done",
+                                         "--item", json.dumps(item)])
+        assert started.wait(5)
+        rc = AD._publish_morning(home, True, None)
+        check("a close in flight at cutoff is included", rc == future.result() == 0 and
+              "Concurrent outcome" in (home / "MORNING-DIGEST.md").read_text())
+
+
 def test_morning_digest_and_email_idempotency(root: Path) -> None:
     home = root / "morning-home"
     job = make_job(home / "automations", "first", STRUCTURED_ITEM.format(date="2026-01-01")).parent
@@ -569,6 +602,7 @@ def main() -> int:
         test_write_refreshes_fleet_report_summary(root)
         test_write_skips_fleet_refresh_when_home_unmappable(root)
         test_reserved_suites_dir_not_a_job(root)
+        test_closeout_during_report(root)
         test_morning_digest_and_email_idempotency(root)
 
     print(f"\n{PASSED} passed, {FAILED} failed")

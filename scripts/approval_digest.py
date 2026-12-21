@@ -517,6 +517,17 @@ def deliver_external(channel: str, digest: str) -> str:
             f"this build; deliver {len(digest)} chars yourself or wire the adapter.")
 
 
+def _published_runs(root: Path):
+    for job in root.iterdir():
+        if job.name.startswith(".") or job.name in FR.RESERVED_JOB_DIR_NAMES or not job.is_dir():
+            continue
+        # A writer that started before the report cutoff must publish its entry
+        # before we snapshot this job. Later writers belong to tomorrow's report.
+        with FR.state_schema.ledger_lock(job, writing=False):
+            paths = list((job / "runs").glob("*.json"))
+        yield from paths
+
+
 def _morning_digest(home: Path, since: _dt.datetime, now: _dt.datetime,
                     previous: list[str]) -> tuple[str, list[str]]:
     """Read a half-open window so a retry never loses a late closeout."""
@@ -524,10 +535,8 @@ def _morning_digest(home: Path, since: _dt.datetime, now: _dt.datetime,
     latest = {}
     unreadable = 0
     for _, root in _roots(str(home)):
-        for path in root.glob("*/runs/*.json"):
+        for path in _published_runs(root):
             job = path.parent.parent.name
-            if job.startswith(".") or job in FR.RESERVED_JOB_DIR_NAMES:
-                continue
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
                 when = _dt.datetime.fromisoformat(record["when"])
