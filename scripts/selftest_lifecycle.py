@@ -150,18 +150,23 @@ def main() -> int:
 
         config = LC.tomllib.loads(orch_toml.read_text())
         prompt = config["prompt"]
-        check("Codex P11 starts on Luna medium",
-              (config["model"], config["reasoning_effort"]) == ("gpt-6-luna", "medium"))
+        check("Codex P11 starts on Astra 6.3 high",
+              (config["model"], config["reasoning_effort"]) == ("gpt-6.3-astra", "high"))
         check("P11 reduces context and preserves independent review",
               all(token in prompt for token in ("--compact", "two failed attempts", "no paid fallback",
-                  "fresh independent stronger reviewer", "Keep raw logs out")))
-        routed = dict(orch_job, model="gpt-6-sol", reasoning_effort="high")
-        custom = LC.tomllib.loads(LC.MAT.emit_codex_toml(routed, prompt, str(ws), "gpt-6.3-astra"))
+                  "fresh independent reviewer on gpt-6.3-astra or claude-opus-5-5 at high effort",
+                  "Keep raw logs out")))
+        check("P11 assigns substantive work directly to Sol or Sonnet",
+              "integration work directly to gpt-6.2-sol or claude-sonnet-5-5" in prompt
+              and "tests and docs to gpt-6-luna or claude-haiku-5-5" in prompt
+              and "at medium for coordination" not in prompt)
+        routed = dict(orch_job, model="gpt-6-sol", reasoning_effort="medium")
+        custom = LC.tomllib.loads(LC.MAT.emit_codex_toml(routed, prompt, str(ws), "gpt-6-luna"))
         check("explicit model and job effort override defaults",
-              (custom["model"], custom["reasoning_effort"]) == ("gpt-6.3-astra", "high"))
+              (custom["model"], custom["reasoning_effort"]) == ("gpt-6-luna", "medium"))
         skill = LC.MAT._skill_md(routed, prompt).split("---")[1]
-        check("Claude P11 requests Haiku 5.5 medium independently of Codex",
-              "model: claude-haiku-5-5" in skill and "effort: medium" in skill)
+        check("Claude P11 requests Opus 5.5 high independently of Codex",
+              "model: claude-opus-5-5" in skill and "effort: high" in skill)
         mixed = dict(orch_job)
         LC.remember_model(mixed, ["codex", "claude"], "sonnet")
         LC.remember_model(mixed, ["codex", "claude"], "gpt-6-sol")
@@ -176,7 +181,10 @@ def main() -> int:
             rc, out = run_lc(["update", "--id", orch_job["id"], "--schedule", "0 1 * * *", *opts])
             file = (home / "scheduled-tasks" / orch_job["id"] / "SKILL.md" if host == "claude"
                     else home / "automations" / orch_job["id"] / "automation.toml")
-            check(f"{host} model survives schedule update", rc == 0 and override in file.read_text(), out)
+            saved = file.read_text()
+            actual = (saved.split("---")[1].split("model: ")[1].splitlines()[0]
+                      if host == "claude" else LC.tomllib.loads(saved)["model"])
+            check(f"{host} model survives schedule update", rc == 0 and actual == override, out)
         check("P11 recovers work and requires independent proof before delivery",
               all(token in prompt for token in ("overnight.py plan", "verify_candidate.py",
                   "run_lock.py reserve", "After a verified merge", "--item", "bd update")))

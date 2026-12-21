@@ -14,7 +14,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- Template version 5 uses compact planning, starts Codex coordination on Luna and requests Haiku 5.5 on Claude. Model overrides persist across schedule changes.
+- Template version 6 uses compact planning, defaults P11 coordination to Astra 6.3 high or Opus 5.5 high, and routes substantive worker tasks to Sol 6.2 or Sonnet 5.5 from the outset. Luna and Haiku 5.5 handle routine work. Provider overrides persist across schedule changes.
 - Template version 4 directs the orchestrator, integrator and leftover resolver to investigate unclear work, verify intent and retain the next action across runs.
 - Approval fingerprints include execution mode. Reapprove suites before reinstalling. Shadow jobs now observe only.
 - Workspace locks share the job token so release and rollback clear the correct locks.

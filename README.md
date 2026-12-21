@@ -44,15 +44,15 @@ Workspace locks coordinate writers. Jobs on the same host reserve reviewer slots
 
 ### How does NightShift choose a model?
 
-New P11 jobs start with Luna on Codex and request Haiku 5.5 on Claude, both at medium effort. Check the active model in your scheduler. The Claude task’s model field is a preference and the host may keep its current model. Use `--model` with `lifecycle.py setup`, `add` or `update` to override the provider default.
+New project orchestrators use `gpt-6.3-astra` on Codex and request `claude-opus-5-5` on Claude, both at high effort. Check the active model in your scheduler. The Claude task’s model field is a preference and the host may keep its current model. Use `--model` with `lifecycle.py setup`, `add` or `update` to override the provider default.
 
 | Work | Routing instructions |
 |---|---|
 | Inventory, filtering and checks | Run scripts first. Preview the smaller input with `python3 scripts/overnight.py plan --repo . --compact`. Inspect live details before acting. |
-| Routine investigation, patches and docs | Luna or Haiku 5.5. Raise effort for harder, bounded tasks. |
-| Cross-system questions, missing evidence or two failed attempts | Send the unresolved question and evidence to Sol or Sonnet. |
-| High-risk decisions or persistent uncertainty | Use Astra or Opus. |
-| Final review | Require a fresh, independent stronger reviewer on the exact commit. If none is available, keep the review pending. |
+| Routine investigation, patches and docs | Luna or Haiku 5.5. |
+| Substantive work, complex fixes, debugging and integration | Sol 6.2 or Sonnet 5.5 from the outset. |
+| Coordinator | Astra 6.3 high or Opus 5.5 high. |
+| Final review | Require a fresh, independent Astra or Opus high reviewer on the exact SHA. If none is available, keep the review pending. |
 
 These are instructions for a subscription-backed agent. The host controls which models can run. NightShift asks the crew to record substitutions, avoid paid fallback and keep raw logs out of handoffs.
 
@@ -167,7 +167,7 @@ To **submit an email now**, run `python3 scripts/approval_digest.py --morning --
 Pulling the latest source leaves copied skills and existing scheduled prompts unchanged. If you installed with `--link`, the linked skill follows your checkout.
 
 1. Inventory jobs with `python3 scripts/discover_agents.py`. Audit Codex prompts with `python3 scripts/optimize_codex_automations.py`. Both commands are read-only by default.
-2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions, including compact planning and model routing in template version 5.
+2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions, including compact planning and model routing in template version 6.
 3. **Protocol 7 includes execution mode in approval fingerprints.** Review and reapprove existing manifests before reinstalling. To track a live Codex job without rewriting its prompt, see [lifecycle adoption](reference/lifecycle.md).
 4. Verify the installed jobs and scheduler. A [disposable walkthrough](reference/scheduler-runtime-walkthrough.md) covers approval checks, overlapping runs and the ledger on macOS.
 

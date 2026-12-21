@@ -180,7 +180,7 @@ Each template may carry an optional `reasoning_effort` default in `pattern_bodie
 
 - **P3** (integrator, sole merge authority) and **P7** (security sweep) → `"high"`. Both carry judgment-heavy classification (merge safety, severity triage) where a wrong call is costly.
 - **P9** (cross-project digest) and **P10** (docs-sync) → `"low"`. Both are mechanical/deterministic — P9 wraps a script and surfaces its output, P10 grounds every edit in verified code.
-- **P11** (project orchestrator) uses medium effort with `gpt-6-luna` on Codex. Claude’s skill requests `claude-haiku-5-5` at medium. Check what the host actually runs. See [model routing](../README.md#how-does-nightshift-choose-a-model) for escalation and independent review.
+- **P11** (project orchestrator) defaults to `gpt-6.3-astra` at high on Codex or requests `claude-opus-5-5` at high on Claude. Substantive worker tasks use Sol 6.2 or Sonnet 5.5 from the outset. Luna and Haiku 5.5 handle routine work. A fresh independent Astra or Opus high reviewer checks the exact SHA. Check what the host actually runs. See [model routing](../README.md#how-does-nightshift-choose-a-model) for details.
 - Patterns without a configured effort inherit the host setting.
 
 Codex resolves the explicit model argument, then the job’s `model`, then the template default. Job `reasoning_effort` overrides the Codex template. Claude uses a separate `claude_model` field. Lifecycle commands save provider overrides for subsequent updates. In multi-agent suites an override targets only its provider.
