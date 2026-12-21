@@ -152,6 +152,9 @@ def main() -> int:
         check("P11 recovers work and requires independent proof before delivery",
               all(token in prompt for token in ("overnight.py plan", "verify_candidate.py",
                   "run_lock.py reserve", "After a verified merge", "--item", "bd update")))
+        check("P11 keeps pre-claim investigation out of the resume store",
+              "Never create a resume link before claiming" in prompt
+              and "Recheck readiness next run" in prompt)
         shadow = dict(orch_job, mode="shadow", params={**orch_job["params"], "gate_mode": "active"})
         shadow_prompt = LC.MAT.build_prompt(shadow, str(orch_toml.parent))
         check("shadow overrides stale active params and has no mutating task body",
