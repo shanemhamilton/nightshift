@@ -141,7 +141,7 @@ Per-suite rules 1–7 are unchanged and still run independently for each manifes
 
 ## Approval / fingerprint reporting
 
-For each active job the validator computes the expected fingerprint from its safety-relevant fields (`template`, `template_version`, `merge_authority`, sorted `write_scope`, `phase`, `schedule`, `params`) and compares it to `approved_fingerprint`:
+For each active job the validator computes the expected fingerprint from its safety-relevant fields (`template`, `template_version`, `merge_authority`, sorted `write_scope`, `phase`, `schedule`, `params`, `mode`) and compares it to `approved_fingerprint`:
 
 - **approved & current** — fingerprint matches → the job may run autonomously.
 - **approved but stale** — a record exists but the config changed since approval → the job must re-enter propose-confirm for the change (runtime job blocks itself; validator flags it).

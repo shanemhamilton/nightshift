@@ -12,6 +12,8 @@ Run: python3 scripts/selftest_digest.py   (exit 0 = all pass)
 from __future__ import annotations
 
 import datetime as _dt
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import importlib.util
 import json
 import os
@@ -20,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -497,6 +500,92 @@ def test_reserved_suites_dir_not_a_job(root: Path) -> None:
           "suites/human-approval.md" not in digest_text, digest_text)
 
 
+def test_closeout_during_report(root: Path) -> None:
+    home = root / "overlap"
+    job = make_job(home / "automations", "overlap", "").parent
+    ledger = _load("overlap_ledger", "run_ledger.py")
+    original_write = ledger._write_run_files
+    original_lock = AD.FR.state_schema.ledger_lock
+    started, reading = Event(), Event()
+
+    def paused_write(*args):
+        started.set()
+        assert reading.wait(5)
+        original_write(*args)
+
+    def reader(*args, **kwargs):
+        reading.set()
+        return original_lock(*args, **kwargs)
+
+    item = {"id": "fixture", "stage": "closed", "summary": "Concurrent outcome", "evidence": "verified"}
+    with mock.patch.dict(os.environ, {"HOME": str(root)}), \
+         mock.patch.object(ledger, "_write_run_files", paused_write), \
+         mock.patch.object(AD.FR.state_schema, "ledger_lock", reader), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(ledger.main, ["close", str(job), "--outcome", "success", "--units", "1",
+                                         "--failure-class", "none", "--stop-reason", "done",
+                                         "--item", json.dumps(item)])
+        assert started.wait(5)
+        rc = AD._publish_morning(home, True, None)
+        check("a close in flight at cutoff is included", rc == future.result() == 0 and
+              "Concurrent outcome" in (home / "MORNING-DIGEST.md").read_text())
+
+
+def test_morning_digest_and_email_idempotency(root: Path) -> None:
+    home = root / "morning-home"
+    job = make_job(home / "automations", "first", STRUCTURED_ITEM.format(date="2026-01-01")).parent
+    other = make_job(home / "automations", "second", "").parent
+    for folder in (job, other, job):
+        item = {"id": "t1", "summary": "Merged safe change", "stage": "merged",
+                "evidence": "/private/path"}
+        subprocess.run([sys.executable, str(HERE / "run_ledger.py"), "close", str(folder),
+                        "--outcome", "success", "--units", "1", "--failure-class", "none",
+                        "--stop-reason", "done", "--item", json.dumps(item)], check=True)
+    args = ["--morning", "--write", "--codex-home", str(home), "--channel", "email"]
+    with mock.patch.dict(os.environ, {"HOME": str(root), "AO_DIGEST_EMAIL": "test@example.com",
+                                      "AO_DIGEST_EXTERNAL_OPTIN": "0"}), \
+            mock.patch.object(AD.subprocess, "run") as send:
+        check("email requires opt-in", AD.main(args) == 1 and not send.called)
+        os.environ["AO_DIGEST_EXTERNAL_OPTIN"] = "1"
+        send.side_effect = OSError("unavailable")
+        check("failed delivery preserves report and retry", AD.main(args) == 1
+              and (home / "MORNING-DIGEST.md").exists() and not (home / ".morning-email.json").exists())
+        send.side_effect = None
+        check("one successful dispatch across retries", AD.main(args) == AD.main(args) == 0
+              and send.call_count == 2)
+        digest = (home / "MORNING-DIGEST.md").read_text()
+        check("dedupe within projects and preserve equal IDs across projects",
+              digest.count("Merged safe change") == 2 and "first — merged" in digest
+              and "second — merged" in digest and "/private/path" not in digest, digest)
+        check("outcomes before decisions", digest.index("## Completed") < digest.index("Delete the stale"))
+        prior = json.loads((home / ".morning-email.json").read_text())
+        now = _dt.datetime.now(_dt.timezone.utc)
+        next_digest, _ = AD._morning_digest(home, _dt.datetime.fromisoformat(prior["until"]),
+                                            now, prior["asks"])
+        check("do not repeat outcomes or unchanged asks", "Merged safe" not in next_digest
+              and "Delete the stale" not in next_digest and "remain open" in next_digest)
+        uncertain = root / "uncertain"
+        with mock.patch.object(Path, "replace", side_effect=OSError("cursor write failed")):
+            first = AD._publish_morning(uncertain, True, "email")
+        check("successful send followed by cursor failure cannot send twice",
+              first == AD._publish_morning(uncertain, True, "email") == 1 and send.call_count == 3)
+        send.side_effect = subprocess.TimeoutExpired("sendmail", 30)
+        timeout = root / "timeout"
+        check("timeout leaves submission uncertain and blocks duplicate mail",
+              AD._publish_morning(timeout, True, "email") == AD._publish_morning(timeout, True, "email") == 1
+              and send.call_count == 4)
+        interrupted = root / "interrupted"
+        send.side_effect = subprocess.CalledProcessError(-9, "sendmail")
+        check("signal after possible acceptance blocks duplicate mail",
+              AD._publish_morning(interrupted, True, "email") == AD._publish_morning(interrupted, True, "email") == 1
+              and send.call_count == 5)
+        send.reset_mock()
+        os.environ["AO_DIGEST_EMAIL"] = "test@example.com\nBcc: x@example.com"
+        with mock.patch.object(AD, "_roots", return_value=[]):
+            check("invalid recipient is refused", AD._publish_morning(root / "invalid", True, "email") == 1
+                  and not send.called)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -513,6 +602,8 @@ def main() -> int:
         test_write_refreshes_fleet_report_summary(root)
         test_write_skips_fleet_refresh_when_home_unmappable(root)
         test_reserved_suites_dir_not_a_job(root)
+        test_closeout_during_report(root)
+        test_morning_digest_and_email_idempotency(root)
 
     print(f"\n{PASSED} passed, {FAILED} failed")
     return 1 if FAILED else 0

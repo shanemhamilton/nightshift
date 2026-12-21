@@ -32,11 +32,15 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+from contextlib import nullcontext
+from email.message import EmailMessage
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -513,6 +517,161 @@ def deliver_external(channel: str, digest: str) -> str:
             f"this build; deliver {len(digest)} chars yourself or wire the adapter.")
 
 
+def _published_runs(root: Path):
+    for job in root.iterdir():
+        if job.name.startswith(".") or job.name in FR.RESERVED_JOB_DIR_NAMES or not job.is_dir():
+            continue
+        # A writer that started before the report cutoff must publish its entry
+        # before we snapshot this job. Later writers belong to tomorrow's report.
+        with FR.state_schema.ledger_lock(job, writing=False):
+            paths = list((job / "runs").glob("*.json"))
+        yield from paths
+
+
+def _morning_digest(home: Path, since: _dt.datetime, now: _dt.datetime,
+                    previous: list[str]) -> tuple[str, list[str]]:
+    """Read a half-open window so a retry never loses a late closeout."""
+    index = build_project_index(str(home))
+    latest = {}
+    unreadable = 0
+    for _, root in _roots(str(home)):
+        for path in _published_runs(root):
+            job = path.parent.parent.name
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                when = _dt.datetime.fromisoformat(record["when"])
+                if not since <= when < now:
+                    continue
+                for item in record.get("items", []):
+                    key = (resolve_project(job, index), item["id"])
+                    if item["stage"] not in {"closed", "merged", "delivered", "pending"}:
+                        raise ValueError("unknown stage")
+                    if item["stage"] != "pending" and not item["evidence"].strip():
+                        raise ValueError("missing evidence")
+                    summary = " ".join(item["summary"].split())
+                    if not summary or not item["id"].strip():
+                        raise ValueError("missing outcome")
+                    if key not in latest or when > latest[key][0]:
+                        latest[key] = (when, item["stage"], summary)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                unreadable += 1
+
+    decisions = {}
+    for _, project, _, path in iter_queue_files(str(home), index):
+        try:
+            items, malformed = parse_queue(path.read_text(encoding="utf-8"))
+            unreadable += len(malformed)
+        except (OSError, UnicodeError):
+            unreadable += 1
+            continue
+        for item in items:
+            if _RESOLVED.search(item["ask"]):
+                continue
+            if _is_incomplete(item):
+                unreadable += 1
+                continue
+            # A changed action or risk needs a fresh decision even under the same heading.
+            key = item_id(project, json.dumps([item["ask"], item["risk"], item["action"],
+                                                item.get("suggested_default")]))
+            decisions[key] = f"{project} — {item['ask']}"
+            if item.get("suggested_default"):
+                decisions[key] += f" Recommended: {item['suggested_default']}"
+
+    outcomes = [f"{project} — {stage}: {summary}" for (project, _), (_, stage, summary)
+                in sorted(latest.items()) if stage != "pending"]
+    asks = [text for key, text in decisions.items() if key not in previous]
+    lines = [f"# NightShift · {now.astimezone().date()}", "", f"## Completed ({len(outcomes)})"]
+    lines.extend("- " + text for text in outcomes)
+    if not outcomes:
+        lines.append("No verified completions recorded.")
+    if len(latest) > len(outcomes):
+        lines.append(f"\nStill in progress: {len(latest) - len(outcomes)}.")
+    if unreadable:
+        lines.append(f"\nIncomplete records: {unreadable}. Check the local ledger and approval queues.")
+    lines.append(f"\n## New decisions ({len(asks)})")
+    lines.extend("- " + text for text in asks)
+    if len(decisions) > len(asks):
+        lines.append(f"{len(decisions) - len(asks)} earlier decisions remain open.")
+    if not decisions and not unreadable:
+        lines.append("Nothing requires your attention.")
+    return "\n".join(lines) + "\n", sorted(decisions)
+
+
+def _send_morning_email(digest: str, day: str) -> None:
+    address = os.environ.get("AO_DIGEST_EMAIL", "")
+    if os.environ.get("AO_DIGEST_EXTERNAL_OPTIN") != "1":
+        raise ValueError("external email requires AO_DIGEST_EXTERNAL_OPTIN=1")
+    if not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", address):
+        raise ValueError("configure a single AO_DIGEST_EMAIL address")
+    message = EmailMessage()
+    message["To"] = address
+    message["Subject"] = f"NightShift overnight report · {day}"
+    # Keep the complete report locally. Reserve room for decisions on busy nights.
+    results, decisions = digest.split("\n## New decisions (", 1)
+    def brief(section: str, limit: int) -> str:
+        words = section.split()
+        if len(words) <= limit:
+            return section
+        return " ".join(words[:limit]) + "… See local MORNING-DIGEST.md.\n"
+    message.set_content(brief(results, 85) + "\n## New decisions (" + brief(decisions, 50))
+    subprocess.run(["/usr/sbin/sendmail", "-t", "-oi"], input=message.as_bytes(),
+                   check=True, capture_output=True, timeout=30)
+
+
+def _publish_morning(home: Path, write: bool, channel: str | None) -> int:
+    if channel and (not write or channel != "email"):
+        print("Morning email requires --write --channel email", file=sys.stderr)
+        return 2
+    state = home / (".morning-email.json" if channel else ".morning-local.json")
+    try:
+        if write:
+            home.mkdir(parents=True, exist_ok=True)
+        with (home / ".morning.lock").open("a+") if write else nullcontext() as lock:
+            if write:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            now = _dt.datetime.now(_dt.timezone.utc)
+            day = now.astimezone().date().isoformat()
+            prior = json.loads(state.read_text()) if state.exists() else {}
+            if write and prior.get("day") == day:
+                print("Already published today.")
+                return 0
+            pending = state.with_suffix(".pending")
+            if channel and pending.exists():
+                attempt = json.loads(pending.read_text())
+                if attempt["day"] == day:
+                    raise ValueError("mail submission uncertain, check the local mail queue before retrying")
+            since = _dt.datetime.fromisoformat(prior["until"]) if prior else now - _dt.timedelta(days=1)
+            digest, keys = _morning_digest(home, since, now, prior.get("asks", []))
+            if not write:
+                print(digest, end="")
+                return 0
+            out = home / "MORNING-DIGEST.md"
+            out.write_text(digest, encoding="utf-8")
+            print(f"Wrote {out}")
+            # A crash or timeout after submission cannot prove the message was rejected.
+            # Persist the attempt before starting sendmail and promote it only on success.
+            with pending.open("w") as stream:
+                json.dump({"until": now.isoformat(), "day": day, "asks": keys}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if channel:
+                try:
+                    _send_morning_email(digest, day)
+                except subprocess.CalledProcessError as exc:
+                    # A signal may have interrupted sendmail after it queued the mail.
+                    if exc.returncode > 0:
+                        pending.unlink()
+                    raise
+                except (ValueError, OSError):
+                    pending.unlink()
+                    raise
+            pending.replace(state)
+            return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Morning report failed: {exc}", file=sys.stderr)
+        return 1
+
+
 def _source_hash(contents: bytes) -> str:
     """First 12 hex chars of the SHA-256 of the displayed source snapshot."""
     return hashlib.sha256(contents).hexdigest()[:12]
@@ -591,10 +750,13 @@ def objectives_line(agent: str, job_id: str, job_path: Path) -> str | None:
 
 # --- D4: emit-only delivery artifacts -----------------------------------------
 
-def emit_launchd(script_path: Path) -> str:
+def emit_launchd(script_path: Path, flags: tuple[str, ...] = ("--notify-macos",)) -> str:
     """Ready-to-install launchd plist that runs this script daily at 06:40.
     EMIT-ONLY: prints XML to stdout; never touches ~/Library/LaunchAgents."""
     python3 = sys.executable or "python3"
+    from xml.sax.saxutils import escape
+    arguments = "\n".join(f"        <string>{escape(arg)}</string>"
+                          for arg in (python3, str(script_path), "--write", *flags))
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -603,10 +765,7 @@ def emit_launchd(script_path: Path) -> str:
     <string>com.nightshift.approval-digest</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{python3}</string>
-        <string>{script_path}</string>
-        <string>--write</string>
-        <string>--notify-macos</string>
+{arguments}
     </array>
     <key>StartCalendarInterval</key>
     <dict>
@@ -624,11 +783,11 @@ def emit_launchd(script_path: Path) -> str:
 """
 
 
-def emit_cron(script_path: Path) -> str:
+def emit_cron(script_path: Path, flags: tuple[str, ...] = ("--notify-macos",)) -> str:
     """Crontab line for the same schedule. EMIT-ONLY: prints to stdout; never
     edits crontab (mirrors the gemini adapter's never-edit-cron policy)."""
     python3 = sys.executable or "python3"
-    return f"40 6 * * * {python3} {script_path} --write --notify-macos\n"
+    return "40 6 * * * " + shlex.join([python3, str(script_path), "--write", *flags]) + "\n"
 
 
 # --- D1: resolve — apply operator-edited decisions back to source ------------
@@ -803,6 +962,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Cross-project approval digest (P9).")
     ap.add_argument("--write", action="store_true",
                     help="write DAILY-APPROVALS.md (default: print only)")
+    ap.add_argument("--morning", action="store_true",
+                    help="render outcomes-first overnight digest from local run ledgers")
     ap.add_argument("--notify-macos", action="store_true",
                     help="post a local macOS notification with the counts")
     ap.add_argument("--channel", choices=["email", "slack"], default=None,
@@ -833,14 +994,23 @@ def main(argv: list[str]) -> int:
     if getattr(args, "subcommand", None) == "resolve":
         return args.func(args)
 
+    flags = ("--notify-macos",)
+    if args.morning:
+        flags = ("--morning",)
+        if args.channel:
+            flags += ("--channel", args.channel)
     if args.emit_launchd:
-        print(emit_launchd(Path(__file__).resolve()), end="")
+        print(emit_launchd(Path(__file__).resolve(), flags), end="")
         return 0
     if args.emit_cron:
-        print(emit_cron(Path(__file__).resolve()), end="")
+        print(emit_cron(Path(__file__).resolve(), flags), end="")
         return 0
 
     today = _dt.date.today()
+    home = Path(args.codex_home).expanduser() if args.codex_home \
+        else Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    if args.morning:
+        return _publish_morning(home, args.write, args.channel)
     items: list[dict] = []
     malformed: list[tuple[str, str]] = []
     project_index = build_project_index(args.codex_home)

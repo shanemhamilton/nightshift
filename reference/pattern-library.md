@@ -14,14 +14,15 @@ Conventions used below:
 Coordinates the whole project as one scheduled job. This is the default suite shape because it avoids same-project jobs waking up inside each other's workspace-lock windows.
 
 - **requires:** a git repo. Individual lanes still require their own capabilities; absent lanes are skipped with reasons.
-- **degrades:** if no CI/gate signal is detected, starts in `shadow` gate mode for integration decisions; producer/reflector lanes can still inspect and prepare safe branches where evidence is sufficient.
+- **degrades:** missing exact-commit review or required check evidence blocks integration. Explicit shadow mode only observes.
 - **params:** `enabled_lanes`, `producer_lanes`, `reflector_lanes`, `janitor_enabled`, `default_branch`, `gate_mode`, `max_total_units = 12`.
 - **adaptive body:**
   - Acquire one job lock and every workspace lock the project may mutate before repo inspection. For split repos, discover nested/sibling git repos first, then acquire all of them.
+  - Reconcile saved Bead and PR links before new work. Claim ready Beads, reuse updater PRs, and serialize dependency updates sharing a lockfile.
   - Build one run plan from `PROJECT-QUEUE.md`, the orchestrator's queues, legacy per-pattern sidecars, and live repo/tracker/deploy state.
   - Run enabled producer lanes inside this same session, using subagents or role-lanes when available. Each producer unit leaves evidence plus a branch/ticket, no-op, or blocked reason.
   - Run the P3 integration lane before ending. Drain produced or previously queued branches/tickets through the safe-merge lane; otherwise push/park and write one structured approval item.
-  - Run P4 cleanup when enabled, then P5/P8 reflector lanes last. Close out once with one consolidated inbox item and all locks released/read back.
+  - Run P4 cleanup when enabled, then P5/P8 reflector lanes last. Close out once with structured ledger outcomes and all locks released/read back.
   - Legacy separate scheduled jobs, if still installed, are treated as history sources only; scheduler changes are handled by lifecycle/scheduler updates, not from inside the run.
 
 ## P1 — coverage-and-quality ratchet  (phase: producer, merge_authority: false)
@@ -53,7 +54,7 @@ From Example 2. Find and fix real user-facing issues by driving the running app.
 From Example 3. The sole merge authority. Turns the night's produced work into a clean `main`.
 
 - **requires:** a git repo with a detectable default branch and a detectable "gates pass" signal.
-- **degrades:** if gates can't be detected, run in `shadow` (write what it *would* merge to the approval queue) until configured.
+- **degrades:** park the candidate when evidence is missing and resume after verification.
 - **params:** `default_branch = <discovered>`, `gate = <discovered>`, `clean_after = true`.
 - **adaptive body:**
   - For every branch/ticket handed off this night, merge to the default branch **only what can be safely merged** (gates pass, no conflicts, clear ownership). Then push.
@@ -117,7 +118,7 @@ Find and remediate security issues; the most safety-gated producer after P2.
   can determine and recommend enabling a scanner; never invent a scan result.
 - **params:** `auto_fix_max_severity = "low"`, `escalate_at_or_above = "high"`, `max_units = 5` (continuation-loop budget for safe fixes).
 - **adaptive body:**
-  - Run the detected scanners and classify each finding by severity and type
+  - Reconcile known advisories against live versions. Prepare recommendations for medium and unknown findings. Classify findings by severity and type
     (vulnerable dependency, leaked secret, injection/unsafe pattern, misconfig).
   - **Safe, low-risk fixes** (e.g. a dependency bump whose gates pass, with no
     behavior change) up to `auto_fix_max_severity` go to a branch + ticket and the
@@ -163,14 +164,9 @@ Keep project documentation in sync with the code that has *actually landed* on t
 
 ---
 
-## P9 — cross-project approval digest  (phase: reflector, merge_authority: false, FLEET-GLOBAL)
-Installed once for the whole fleet, not per project. Runs after every project's reflectors and collapses the scattered `human-approval.md` queues into one morning inbox, so the operator has a single low-effort place to clear decisions across all projects.
+## P9 — morning report across projects
 
-- **requires:** nothing project-specific — it reads `~/.codex/automations/*/human-approval.md` (and other agents' queues via the adapter table). Read-only over every queue; it never mutates one.
-- **degrades:** if no queue has pending items, it writes an empty digest and notifies nothing.
-- **engine:** `scripts/approval_digest.py` — dedupes, ranks by age, buckets "safe to batch-approve" vs "needs judgment" (unknown risk stays in needs-judgment, conservatively), filters self-resolved closure notes (surfacing the count), refreshes the fleet headline when writing the morning digest, and writes `~/.codex/DAILY-APPROVALS.md`.
-- **delivery:** optional local macOS notification (`--notify-macos`); external email/Slack (`--channel`) stays OFF unless a destination is configured AND `AO_DIGEST_EXTERNAL_OPTIN=1`, because sending crosses the external-send boundary.
-- **adaptive body:** run the engine, sanity-check counts against the live queues, surface malformed items under "Needs cleanup", and never approve or act — surfacing is the whole job.
+Schedule `approval_digest.py --morning --write` once for all projects. It reads per-item outcomes and structured approval queues, deduplicates outcomes and reports new or changed decisions. See the README for optional email setup. The publisher has no merge or deployment authority.
 
 ---
 

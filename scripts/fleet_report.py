@@ -162,7 +162,7 @@ def _load_run_entries(job_dir: Path) -> list[dict]:
         return []
     entries: list[dict] = []
     try:
-        paths = sorted(runs_dir.iterdir())
+        paths = sorted(runs_dir.glob("*.md"))
     except OSError:
         return []
     for p in paths:

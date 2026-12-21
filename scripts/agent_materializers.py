@@ -26,7 +26,7 @@ from pathlib import Path
 
 import agent_adapters
 import naming
-from pattern_bodies import BODIES, DEFAULTS
+from pattern_bodies import BODIES, DEFAULTS, DELIVERY
 
 # Share the managed block, sidecar templates, and fingerprint from the optimizer
 # (single source of truth) by loading it by path — robust regardless of cwd.
@@ -44,7 +44,17 @@ def build_prompt(job: dict, job_dir: str) -> str:
     params = dict(DEFAULTS.get(template, {}))
     params.update(job.get("params", {}) or {})
     params["integrator"] = job.get("hands_off_to") or DEFAULT_INTEGRATOR
-    body = BODIES[template].format(**params)
+    mode = job.get("mode", "active")
+    params["gate_mode"] = mode
+    if mode != "active" or (template in {"P3", "P11"} and job.get("merge_authority") is not True):
+        body = (f"## {template} — observation only ({mode})\n"
+                "Report what would run. No project, tracker or remote mutations, merges, "
+                "delivery or notifications. Only local job bookkeeping is allowed.")
+    else:
+        body = BODIES[template].format(**params)
+        if template in {"P3", "P11"}:
+            body += "\n\n" + DELIVERY
+    body = f"Approved write scope: {job.get('write_scope', [])!r}\n" + body
     return OPT.managed_block(job_dir) + "\n\n" + body
 
 
@@ -177,7 +187,7 @@ def emit_codex_toml(job: dict, prompt: str, cwd: str, model: str | None,
         "prompt = '''",
         prompt,
         "'''",
-        'status = "ACTIVE"',
+        'status = "disabled"' if job.get("mode") == "disabled" else 'status = "ACTIVE"',
         f"rrule = {_q(cron_to_rrule(schedule))}",
     ]
     if warning:

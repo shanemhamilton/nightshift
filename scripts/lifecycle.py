@@ -167,6 +167,7 @@ def cmd_setup(args) -> int:
     caps = PP.detect(root)
     jobs, skipped = PP.decide(caps, orchestrated=not args.classic_suite)
     PP.localize(jobs, root.name)  # project-scope ids + stamp display names
+    PP.stagger_schedules(jobs, root.name)
     suite = {"project": root.name, "workspace": str(root), "state_dir": "state"}
     print(PP.rationale_text(caps, jobs, skipped) + "\n")
     if validate(suite, jobs) != 0:
@@ -325,6 +326,8 @@ def cmd_remove(args) -> int:
     if not args.apply:
         print(f"\nDry run — would {action} '{args.id}'. Re-run with --apply.")
         return 0
+    if not args.purge:
+        stamp_approval(job, args.by)
     save_suite(suite_path, suite, new_jobs, header="# Job retired by lifecycle.py remove.")
     print(f"\n{action} '{args.id}':")
     agents = targets(args.agent) if args.agent else (job.get("agents") or ["codex"])

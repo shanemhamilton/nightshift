@@ -130,7 +130,14 @@ def main() -> int:
         orch_job = LC.find_job(orch_jobs, "demo-app-project-orchestrator")
         check("orchestrated setup uses P11", orch_job is not None
               and orch_job.get("template") == "P11"
-              and orch_job.get("merge_authority") is True, orch_job)
+              and orch_job.get("merge_authority") is True
+              and orch_job.get("template_version") == PP2.TEMPLATE_VERSION
+              and orch_job.get("mode") == "active",
+              orch_job)
+        check("P11 advertises dependency updates and exact test evidence",
+              orch_job is not None
+              and "Dependencies" in orch_job.get("params", {}).get("producer_lanes", "")
+              and orch_job.get("mode") == "active", orch_job)
         orch_toml = (orch_home / "automations" / "demo-app-project-orchestrator"
                      / "automation.toml")
         check("orchestrator prompt renders coordinator body",
@@ -140,6 +147,23 @@ def main() -> int:
               orch_toml.read_text() if orch_toml.is_file() else "missing")
         check("orchestrated setup does not install separate coverage job",
               not (orch_home / "automations" / "demo-app-coverage-ratchet").exists())
+
+        prompt = LC.tomllib.loads(orch_toml.read_text())["prompt"]
+        check("P11 recovers work and requires independent proof before delivery",
+              all(token in prompt for token in ("overnight.py plan", "verify_candidate.py",
+                  "run_lock.py reserve", "After a verified merge", "--item", "bd update")))
+        shadow = dict(orch_job, mode="shadow", params={**orch_job["params"], "gate_mode": "active"})
+        shadow_prompt = LC.MAT.build_prompt(shadow, str(orch_toml.parent))
+        check("shadow overrides stale active params and has no mutating task body",
+              "observation only" in shadow_prompt and "bd update" not in shadow_prompt
+              and "After a verified merge" not in shadow_prompt)
+        check("switching authority mode invalidates approval",
+              LC.PP.compute_fingerprint(dict(orch_job, mode="shadow")) != orch_job["approved_fingerprint"])
+
+        legacy = _integrator_job("classic-legacy", 3)
+        del legacy["mode"]
+        check("omitted mode retains the classic active integrator after approval",
+              "After a verified merge" in LC.MAT.build_prompt(legacy, str(orch_toml.parent)))
 
         # --- classic setup (codex) -----------------------------------------
         rc, out = run_lc(["setup", str(ws), "--suite", str(suite_path),
@@ -151,6 +175,12 @@ def main() -> int:
         autos = codex_home / "automations"
         integ_toml = autos / "demo-app-repo-hygiene" / "automation.toml"
         check("integrator installed (project-scoped id)", integ_toml.is_file())
+        _, classic_jobs = LC.load_suite(suite_path)
+        classic_integ = LC.find_job(classic_jobs, "demo-app-repo-hygiene")
+        check("classic integrator uses active exact-commit readiness without CI dependency",
+              classic_integ is not None and classic_integ.get("mode") == "active"
+              and classic_integ.get("template_version") == PP2.TEMPLATE_VERSION,
+              classic_integ)
         check("producer sidecars created",
               (autos / "demo-app-coverage-ratchet" / "memory.md").is_file())
         docs_toml = autos / "demo-app-docs-sync" / "automation.toml"
@@ -630,6 +660,38 @@ def main() -> int:
                   caps_npm["evidence"])
         finally:
             PP2.shutil.which = orig_which
+
+        # P11 readiness signals are repo-local; a globally installed `bd` alone
+        # is not enough to advertise Beads maintenance.
+        f11_root = root / "f11-project"
+        f11_root.mkdir()
+        (f11_root / "pyproject.toml").write_text("[project]\nname='f11'\n", encoding="utf-8")
+        (f11_root / "scripts").mkdir()
+        (f11_root / "scripts" / "selftest_lifecycle.py").write_text("pass\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=f11_root)
+        f11_caps = PP2.detect(f11_root)
+        f11_jobs, _ = PP2.decide(f11_caps)
+        f11_job = f11_jobs[0]
+        check("P11 recognizes repository selftest as readiness evidence",
+              f11_caps["test_net"] is True
+              and "selftest_lifecycle.py" in f11_caps["evidence"]["test_net"]
+              and f11_job["mode"] == "active", f11_caps)
+        old_which = PP2.shutil.which
+        try:
+            PP2.shutil.which = lambda name: "/usr/bin/bd" if name == "bd" else None
+            f11_caps = PP2.detect(f11_root)
+        finally:
+            PP2.shutil.which = old_which
+        f11_jobs, _ = PP2.decide(f11_caps)
+        f11_job = f11_jobs[0]
+        check("bd alone does not enable Beads lane; package manifest enables dependencies",
+              f11_caps["tracker"] is False and f11_caps["dependency_updates"] is True
+              and "Dependencies" in f11_job["params"]["producer_lanes"]
+              and "Beads" not in f11_job["params"]["producer_lanes"], f11_job)
+        (f11_root / ".beads").mkdir()
+        bead_jobs, _ = PP2.decide(PP2.detect(f11_root))
+        check("repo-local Beads configuration enables the Beads maintenance label",
+              "Beads" in bead_jobs[0]["params"]["producer_lanes"], bead_jobs[0])
 
         # --- v0.7.2 Fix 3: adopt wires a producer's hands_off_to to the suite's
         #     integrator (parity with `add`), so adopting a producer no longer

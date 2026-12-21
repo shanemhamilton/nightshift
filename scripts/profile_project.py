@@ -48,7 +48,7 @@ except ModuleNotFoundError:  # pragma: no cover
     except ModuleNotFoundError:
         sys.exit("Needs Python 3.11+ (tomllib) or `pip install tomli`.")
 
-TEMPLATE_VERSION = 2
+TEMPLATE_VERSION = 3
 
 # Phase schedules (cron) — keep producer < integrator < janitor < reflector.
 PHASE_SCHEDULE = {
@@ -150,7 +150,9 @@ def detect(root: Path) -> dict:
     stack_checks = [
         ("node", lambda: _exists(root, "package.json")),
         ("swift/ios", lambda: _exists(root, "Package.swift") or _glob_any(root, "*.xcodeproj", "*.xcworkspace")),
-        ("python", lambda: _exists(root, "pyproject.toml", "setup.py", "requirements.txt")),
+        ("python", lambda: _exists(root, "pyproject.toml", "setup.py", "setup.cfg",
+                                   "requirements.txt", "Pipfile", "poetry.lock",
+                                   "uv.lock", "pixi.toml")),
         ("ruby", lambda: _exists(root, "Gemfile")),
         ("go", lambda: _exists(root, "go.mod")),
         ("rust", lambda: _exists(root, "Cargo.toml")),
@@ -165,9 +167,14 @@ def detect(root: Path) -> dict:
 
     # test safety net
     test_dir = _exists(root, "tests", "test", "Tests", "spec", "__tests__")
-    caps["test_net"] = bool(test_dir and stacks)
+    selftest = _glob_any(root, "scripts/selftest_*.py", "scripts/selftest_*.sh",
+                         "scripts/selftest_*.js", "scripts/selftest_*.ts",
+                         "scripts/selftest_*.swift")
+    caps["test_net"] = bool((test_dir and stacks) or selftest)
     if test_dir:
         caps["evidence"]["test_net"] = f"{test_dir}/ present"
+    elif selftest:
+        caps["evidence"]["test_net"] = f"{selftest} present"
 
     # CI gate
     ci = _glob_any(root, ".github/workflows/*.yml", ".github/workflows/*.yaml") \
@@ -177,10 +184,20 @@ def detect(root: Path) -> dict:
         caps["evidence"]["ci_gate"] = ci
 
     # tracker
-    tracker = _which("bd") or bool(_exists(root, ".beads"))
+    # A binary on PATH says nothing about this repo's tracker setup. Require
+    # project-local Beads configuration before advertising tracker maintenance.
+    tracker = bool(_exists(root, ".beads"))
     caps["tracker"] = tracker
     if tracker:
-        caps["evidence"]["tracker"] = "beads (bd)"
+        caps["evidence"]["tracker"] = ".beads configuration present"
+
+    dependency_manifest = _exists(
+        root, "package.json", "pyproject.toml", "requirements.txt", "Pipfile",
+        "Gemfile", "go.mod", "Cargo.toml", "pom.xml", "build.gradle",
+        "build.gradle.kts", "Package.swift")
+    caps["dependency_updates"] = bool(dependency_manifest)
+    if dependency_manifest:
+        caps["evidence"]["dependency_updates"] = dependency_manifest
 
     # UI driver for P2
     ios_sim = ("swift/ios" in stacks) and _which("xcrun")
@@ -353,15 +370,10 @@ def decide_classic(caps: dict) -> tuple[list[dict], list[tuple[str, str]]]:
 
     has_producers = any(j["phase"] == "producer" for j in jobs)
 
-    # integrator (sole merge authority); shadow until a gate is known
-    integ_mode = "active" if caps["ci_gate"] else "shadow"
+    # Runtime proof, not configuration discovery, determines merge eligibility.
     jobs.append(_job(INTEGRATOR_ID, "P3", "integrator", merge_authority=True,
-                     write_scope=["**"], mode=integ_mode,
+                     write_scope=["**"],
                      params={"default_branch": caps["default_branch"], "clean_after": True}))
-    if integ_mode == "shadow":
-        skipped.append(("note", "repo-hygiene starts in shadow mode: no CI 'gates pass' "
-                                "signal detected — it will report would-merge actions until "
-                                "you configure the gate"))
 
     # janitor only if there is produced work to clean up after
     if has_producers:
@@ -417,7 +429,7 @@ def decide(caps: dict, *, orchestrated: bool = True) -> tuple[list[dict], list[t
         skipped.append(("P6", "code-simplification lane disabled: no complexity signal / "
                               "linter detected"))
 
-    if caps["security_scanner"]:
+    if caps["security_scanner"] or caps.get("dependency_updates"):
         producers.append("P7 code-security")
     else:
         skipped.append(("P7", "code-security lane disabled: no scanner detected — enable "
@@ -429,16 +441,17 @@ def decide(caps: dict, *, orchestrated: bool = True) -> tuple[list[dict], list[t
         skipped.append(("P10", "documentation-sync lane disabled: no documentation surface "
                                "(README, docs/, API spec, or docs generator) detected"))
 
+    if caps.get("dependency_updates"):
+        producers.append("Dependencies")
+    if caps.get("tracker"):
+        producers.append("Beads")
+
     enabled = producers + ["P3 repo-hygiene integrator"]
     if producers:
         enabled.append("P4 leftover resolver")
     enabled += ["P5 collaboration meta-learner", "P8 dev-environment reflector"]
 
-    mode = "active" if caps["ci_gate"] else "shadow"
-    if mode == "shadow":
-        skipped.append(("note", "project orchestrator starts in shadow gate mode: no CI "
-                                "'gates pass' signal detected — integration lane reports "
-                                "would-merge actions until you configure the gate"))
+    mode = "active"
     skipped.append(("P11", "project orchestrator selected: individual P1-P10 lanes run "
                            "inside one lock-owning scheduled job; use --classic-suite "
                            "or lifecycle add for separate jobs"))
@@ -452,7 +465,6 @@ def decide(caps: dict, *, orchestrated: bool = True) -> tuple[list[dict], list[t
             "producer_lanes": ", ".join(producers) if producers else "none",
             "reflector_lanes": "P5 collaboration meta-learner, P8 dev-environment reflector",
             "janitor_enabled": bool(producers),
-            "gate_mode": mode,
             "max_total_units": 12,
         },
     )]

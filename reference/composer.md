@@ -62,7 +62,7 @@ It deliberately ignores cosmetic edits (wording, comments, tightening a gate) so
 
 ## Optional: shadow rollout
 
-For any job that can merge to `main`, the composer can set `mode = "shadow"` for the first N runs. In shadow mode the job does everything except the irreversible step — it writes what it *would* merge/push to the approval queue. Promote to `mode = "active"` after the shadow runs look right. Recommended default for new integrators; optional for read-only producers.
+Set `mode = "shadow"` for observation only. Active jobs can integrate from the first authorized run with independent review and passing required checks on the exact candidate. Changing the mode requires fresh approval.
 
 ## Safety posture (composer-specific)
 

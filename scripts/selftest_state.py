@@ -546,6 +546,37 @@ def test_run_ledger_list_fields_roundtrip(root: Path) -> None:
           str(entry_record))
 
 
+@register("run_ledger: --item writes machine-readable run JSON and parses it")
+def test_run_ledger_items_json(root: Path) -> None:
+    job_dir = make_job_dir(root, "ledger-items")
+    item = json.dumps({"id": "PR-7", "summary": "Merge parser fix", "stage": "merged",
+                       "evidence": "merge commit abc123"})
+    closed = run_ledger("close", str(job_dir), "--outcome", "success", "--units", "1",
+                        "--stop-reason", "done", "--failure-class", "none", "--item", item)
+    files = list((job_dir / "runs").glob("*.json"))
+    check("item close succeeds and writes JSON", closed.returncode == 0 and len(files) == 1,
+          closed.stdout + closed.stderr)
+    payload = json.loads(files[0].read_text(encoding="utf-8"))
+    check("one close counts once across both formats", len(FLEET_REPORT._load_run_entries(job_dir)) == 1)
+    check("JSON item has expected schema", payload.get("items") == [json.loads(item)], str(payload))
+    parsed = STATE_SCHEMA.parse_run_entry(files[0])
+    check("schema parser reads JSON item", parsed is not None and parsed.get("items") == [json.loads(item)], str(parsed))
+
+
+@register("run_ledger: retryable failures are neutral and identical escalations are suppressed")
+def test_run_ledger_retryable_and_suppressed(root: Path) -> None:
+    job_dir = make_job_dir(root, "ledger-retryable")
+    transient = run_ledger("close", str(job_dir), "--outcome", "failed", "--units", "0",
+                           "--stop-reason", "network retry", "--failure-class", "network-error")
+    check("network retry does not escalate", transient.returncode == 0 and "counter=neutral" in transient.stdout,
+          transient.stdout)
+    args = ("close", str(job_dir), "--outcome", "blocked", "--units", "0",
+            "--stop-reason", "same blocker", "--failure-class", "blocked-by-dirty-worktree")
+    results = [run_ledger(*args) for _ in range(4)]
+    check("threshold crossed once", results[2].returncode == 3 and results[3].returncode == 0,
+          str([(r.returncode, r.stdout) for r in results]) )
+
+
 @register("run_ledger: close preserves pre-existing human content in memory.md")
 def test_run_ledger_preserves_human_memory(root: Path) -> None:
     job_dir = make_job_dir(root, "ledger-preserve")
@@ -1428,6 +1459,71 @@ def test_trusted_dead_pid_other_host_protected(root: Path) -> None:
                                    host="some-other-host.invalid"))
     check("trusted dead pid on another host is_abandoned False (can't verify liveness)",
           RUN_LOCK_MOD.is_abandoned(RUN_LOCK_MOD.parse_owner(lock)) is False)
+
+
+@register("workspace locks share the job token for release, rollback, and reclaim")
+def test_workspace_token_lifecycle(root: Path) -> None:
+    locks_root = root / "workspace-token-locks"
+    workspace = str(root / "workspace-token-target")
+    job = make_job_dir(root, "workspace-token-job")
+    acquired = run_lock("acquire", str(job), "--workspace", workspace,
+                        "--locks-root", str(locks_root))
+    check("workspace acquire succeeds", acquired.returncode == 0, acquired.stdout)
+    token = acquired.stdout.split("token=", 1)[1].split()[0]
+    ws_lock = RUN_LOCK_MOD._workspace_lock_dir(locks_root, workspace)
+    check("workspace owner uses printed job token",
+          RUN_LOCK_MOD.parse_owner(ws_lock).get("token") == token)
+    released = run_lock("release", str(job), "--workspace", workspace,
+                        "--locks-root", str(locks_root), "--token", token)
+    check("release removes job and workspace locks",
+          released.returncode == 0 and not (job / ".automation.lock").exists()
+          and not ws_lock.exists(), released.stdout)
+
+    # A second lock blocks acquisition after the first workspace was taken;
+    # rollback must remove both the partial workspace hold and job hold.
+    rollback_job = make_job_dir(root, "workspace-token-rollback")
+    blocker = RUN_LOCK_MOD._workspace_lock_dir(locks_root, str(root / "blocked"))
+    craft_owner_file(blocker, pid=os.getpid(),
+                     lease_until=datetime.now(timezone.utc) + timedelta(minutes=30),
+                     token="blocker")
+    rolled_back = run_lock("acquire", str(rollback_job), "--workspace", workspace,
+                           "--workspace", str(root / "blocked"),
+                           "--locks-root", str(locks_root))
+    first_ws = RUN_LOCK_MOD._workspace_lock_dir(locks_root, workspace)
+    check("contended multi-workspace acquire rolls back job and partial workspace",
+          rolled_back.returncode == 2
+          and not (rollback_job / ".automation.lock").exists()
+          and not first_ws.exists(), rolled_back.stdout)
+
+    # Explicit reclaim replaces an abandoned job lock and takes over its
+    # abandoned workspace lock with the same replacement token.
+    reclaim_job = make_job_dir(root, "workspace-token-reclaim")
+    job_lock = reclaim_job / ".automation.lock"
+    ws_reclaim = RUN_LOCK_MOD._workspace_lock_dir(locks_root, workspace)
+    expired = datetime.now(timezone.utc) - timedelta(minutes=10)
+    craft_owner_file(job_lock, pid=999999, lease_until=expired, token="old-job")
+    craft_owner_file(ws_reclaim, pid=999999, lease_until=expired, token="old-ws")
+    reclaimed = run_lock("reclaim", str(reclaim_job), "--workspace", workspace,
+                         "--locks-root", str(locks_root))
+    new_token = RUN_LOCK_MOD.parse_owner(job_lock).get("token")
+    check("explicit reclaim succeeds", reclaimed.returncode == 0, reclaimed.stdout)
+    check("reclaimed workspace shares new job token",
+          RUN_LOCK_MOD.parse_owner(ws_reclaim).get("token") == new_token)
+    released_reclaimed = run_lock("release", str(reclaim_job), "--workspace", workspace,
+                                  "--locks-root", str(locks_root), "--token", new_token)
+    check("reclaimed locks release together",
+          released_reclaimed.returncode == 0 and not job_lock.exists()
+          and not ws_reclaim.exists(), released_reclaimed.stdout)
+
+
+@register("one reviewer slot cannot be double-booked across projects")
+def test_review_capacity(root: Path) -> None:
+    args = ["reserve", "--locks-root", str(root), "--slots", "1"]
+    first = json.loads(run_lock(*args).stdout)
+    check("defer when no reviewer is free", run_lock(*args).returncode == 2)
+    check("only slot owner can release", run_lock("release", first["slot"], "--token", "bad").returncode == 2)
+    check("release slot after handoff", run_lock("release", first["slot"], "--token", first["token"]).returncode == 0)
+    check("next project can proceed", run_lock(*args).returncode == 0)
 
 
 def main() -> int:
