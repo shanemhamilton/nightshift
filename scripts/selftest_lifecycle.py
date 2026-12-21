@@ -160,6 +160,11 @@ def main() -> int:
         check("switching authority mode invalidates approval",
               LC.PP.compute_fingerprint(dict(orch_job, mode="shadow")) != orch_job["approved_fingerprint"])
 
+        legacy = _integrator_job("classic-legacy", 3)
+        del legacy["mode"]
+        check("omitted mode retains the classic active integrator after approval",
+              "After a verified merge" in LC.MAT.build_prompt(legacy, str(orch_toml.parent)))
+
         # --- classic setup (codex) -----------------------------------------
         rc, out = run_lc(["setup", str(ws), "--suite", str(suite_path),
                           "--classic-suite",

@@ -44,7 +44,7 @@ def build_prompt(job: dict, job_dir: str) -> str:
     params = dict(DEFAULTS.get(template, {}))
     params.update(job.get("params", {}) or {})
     params["integrator"] = job.get("hands_off_to") or DEFAULT_INTEGRATOR
-    mode = job.get("mode", "shadow")
+    mode = job.get("mode", "active")
     params["gate_mode"] = mode
     if mode != "active" or (template in {"P3", "P11"} and job.get("merge_authority") is not True):
         body = (f"## {template} — observation only ({mode})\n"

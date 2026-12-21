@@ -626,6 +626,11 @@ def _publish_morning(home: Path, write: bool, channel: str | None) -> int:
             if write and prior.get("day") == day:
                 print("Already published today.")
                 return 0
+            pending = state.with_suffix(".pending")
+            if channel and pending.exists():
+                attempt = json.loads(pending.read_text())
+                if attempt["day"] == day:
+                    raise ValueError("mail submission uncertain, check the local mail queue before retrying")
             since = _dt.datetime.fromisoformat(prior["until"]) if prior else now - _dt.timedelta(days=1)
             digest, keys = _morning_digest(home, since, now, prior.get("asks", []))
             if not write:
@@ -634,10 +639,18 @@ def _publish_morning(home: Path, write: bool, channel: str | None) -> int:
             out = home / "MORNING-DIGEST.md"
             out.write_text(digest, encoding="utf-8")
             print(f"Wrote {out}")
+            # A crash or timeout after submission cannot prove the message was rejected.
+            # Persist the attempt before starting sendmail and promote it only on success.
+            with pending.open("w") as stream:
+                json.dump({"until": now.isoformat(), "day": day, "asks": keys}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
             if channel:
-                _send_morning_email(digest, day)
-            pending = state.with_suffix(".tmp")
-            pending.write_text(json.dumps({"until": now.isoformat(), "day": day, "asks": keys}))
+                try:
+                    _send_morning_email(digest, day)
+                except (ValueError, OSError, subprocess.CalledProcessError):
+                    pending.unlink()
+                    raise
             pending.replace(state)
             return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

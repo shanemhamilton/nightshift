@@ -531,10 +531,21 @@ def test_morning_digest_and_email_idempotency(root: Path) -> None:
                                             now, prior["asks"])
         check("do not repeat outcomes or unchanged asks", "Merged safe" not in next_digest
               and "Delete the stale" not in next_digest and "remain open" in next_digest)
+        uncertain = root / "uncertain"
+        with mock.patch.object(Path, "replace", side_effect=OSError("cursor write failed")):
+            first = AD._publish_morning(uncertain, True, "email")
+        check("successful send followed by cursor failure cannot send twice",
+              first == AD._publish_morning(uncertain, True, "email") == 1 and send.call_count == 3)
+        send.side_effect = subprocess.TimeoutExpired("sendmail", 30)
+        timeout = root / "timeout"
+        check("timeout leaves submission uncertain and blocks duplicate mail",
+              AD._publish_morning(timeout, True, "email") == AD._publish_morning(timeout, True, "email") == 1
+              and send.call_count == 4)
+        send.reset_mock()
         os.environ["AO_DIGEST_EMAIL"] = "test@example.com\nBcc: x@example.com"
         with mock.patch.object(AD, "_roots", return_value=[]):
             check("invalid recipient is refused", AD._publish_morning(root / "invalid", True, "email") == 1
-                  and send.call_count == 2)
+                  and not send.called)
 
 
 def main() -> int:
