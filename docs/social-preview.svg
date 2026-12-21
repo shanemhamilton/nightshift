@@ -51,11 +51,11 @@
   <rect width="1280" height="640" fill="url(#moon)" mask="url(#crescent)"/>
 
   <!-- wordmark -->
-  <text x="96" y="300" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="118" font-weight="800" letter-spacing="-3" fill="#f4f6ff">night<tspan fill="url(#accent)">shift</tspan></text>
+  <text x="96" y="300" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="118" font-weight="800" letter-spacing="-3" fill="#f4f6ff">Night<tspan fill="url(#accent)">Shift</tspan></text>
 
   <!-- tagline -->
-  <text x="100" y="362" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="31" font-weight="500" fill="#aab4e6">Your AI agents don&#8217;t clock out.</text>
-  <text x="100" y="408" font-family="Georgia, Times New Roman, serif" font-size="27" font-style="italic" fill="#7f8bc4">Recurring automations that behave like reliable operators &#8212; not stateless prompts.</text>
+  <text x="100" y="368" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="41" font-weight="500" fill="#aab4e6">Pick up unfinished work overnight.</text>
+  <text x="100" y="418" font-family="Georgia, Times New Roman, serif" font-size="27" font-style="italic" fill="#bfc9f4">One morning report across projects.</text>
 
   <!-- agents row -->
   <g stroke="#2b3566" stroke-width="1.2" fill="#ffffff" fill-opacity="0.05">
@@ -72,6 +72,6 @@
   </g>
 
   <!-- footer -->
-  <text x="100" y="588" font-family="SF Mono, Menlo, Consolas, monospace" font-size="19" fill="#5b659c">github.com/shanemhamilton/nightshift</text>
-  <text x="1180" y="588" text-anchor="end" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="600" fill="#5b659c">MIT licensed</text>
+  <text x="100" y="588" font-family="SF Mono, Menlo, Consolas, monospace" font-size="19" fill="#9faeea">github.com/shanemhamilton/nightshift</text>
+  <text x="1180" y="588" text-anchor="end" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="19" font-weight="600" fill="#9faeea">MIT licensed</text>
 </svg>
