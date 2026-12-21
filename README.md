@@ -1,120 +1,158 @@
 # NightShift
 
-Log ready Beads during the day. The overnight agent resumes unfinished work, checks eligible dependency updates and known advisories, and follows your repository’s review, merge and delivery rules. One morning report covers every participating project.
+**Log the work during the day. Wake up to one report across projects.**
 
-NightShift installs as the `automation-optimizer` skill. Its Python helpers prepare work, validate evidence and record results. Your scheduled agent performs the engineering work. A plan or a passing proof file alone cannot merge or release anything.
+NightShift gives a scheduled coding agent a way to pick up a half-finished pull request, claim a ready ticket in Beads, or handle a dependency patch. The agent checks what already happened before starting again. The morning report leads with completed work and highlights decisions that need you.
 
-It does three things:
+[Website and sample report](https://shanemhamilton.github.io/nightshift/) · [Quick start](#quick-start) · [Morning report](#morning-report) · [Upgrading](#upgrading) · [Changes in PR #13](https://github.com/shanemhamilton/nightshift/pull/13)
 
-- **Optimize** existing recurring automations: inject a versioned operating protocol (persistent memory, run ledger, **atomic acquire-or-defer concurrency lock** with a lease, tool preflight, change-detection, failure taxonomy, stop rules, a continuation loop that completes multiple bounded work-units per run, multi-agent execution, structured human-approval queue, **scope-gated safe-merge** closeout), idempotently and with backups.
-- **Compose** new automation suites from a project orchestrator (**P11**) that runs the producer/integrator/janitor/reflector lanes under one project lock by default. The older individual adaptive patterns (coverage ratchet, product-value loop, repo-hygiene integrator, leftover resolver, collaboration meta-learner, code-simplification, code-security, dev-environment self-reflection, documentation-sync ratchet) remain available through `--classic-suite` or lifecycle `add`. Templates are capability-driven: they detect what a project supports and degrade gracefully, never guessing commands. One fleet-wide job (**P9**) summarizes outcomes and new decisions.
-- **Discover** what automations are already installed across every agent.
+NightShift is an open-source skill called `automation-optimizer` plus Python tools. Your coding agent and scheduler supply the execution environment. You choose the projects, permissions and review requirements.
 
-## Overnight workflow
+## Quick start
 
-Use Python 3.11 or newer. Preview a project before enabling it.
-
-```bash
-python3 scripts/overnight.py plan --repo /path/to/project
-python3 scripts/lifecycle.py setup /path/to/project --agent codex
-```
-
-After reviewing the proposal, add `--apply` to setup to install it. Existing manifests need fresh approval because the fingerprint now includes execution mode. Review custom schedules and scopes before regenerating a suite. An explicit `shadow` job only observes. An active integrator must verify fresh independent review and passing checks at the exact commit. Run `python3 scripts/verify_candidate.py --help` for the evidence format. The verifier checks the supplied records against Git. The agent must verify their provenance and completeness.
-
-Ready unassigned project Beads need no extra label. Defer anything you want to keep out of the queue. The planner uses `bd`, local Git and authenticated `gh` when available. It stores recovery links under the Git common directory, leaving tracked files alone. Before starting a unit, the agent reserves a reviewer slot shared across local projects. All jobs on a host must use the same verified slot count. A change cannot authorize its own deployment.
-
-## One morning report
-
-```bash
-python3 scripts/approval_digest.py --morning
-python3 scripts/approval_digest.py --morning --write
-python3 scripts/approval_digest.py --morning --channel email --emit-launchd
-```
-
-The first command previews the report. The second writes `MORNING-DIGEST.md` under `CODEX_HOME` (default `~/.codex`). The third prints a daily 06:40 schedule. Use `--emit-cron` for cron. Install only one publisher across projects. Schedule generation does not change the host.
-
-For email, configure a working `/usr/sbin/sendmail` and set `AO_DIGEST_EMAIL` to one approved recipient and `AO_DIGEST_EXTERNAL_OPTIN=1` in the scheduler environment. Run `python3 scripts/approval_digest.py --morning --write --channel email` to publish. The local report survives a failed submission. A successful handoff to the mail service is recorded once per local day. Mailbox delivery depends on that service. The first report covers 24 hours, then each covers the time since the last successful publication. Local and email publication keep separate cursors. Only include shareable summaries and decisions. The detailed approval workflow remains available through `approval_digest.py --write`.
-
-## Install
+Use Git and Python 3.11 or newer on macOS or Linux. These commands clone NightShift and preview it against its own checkout. They leave your installed jobs and tickets alone.
 
 ```bash
 git clone https://github.com/shanemhamilton/nightshift.git
 cd nightshift
-python3 scripts/install_skill.py            # installs into every detected agent
-python3 scripts/install_skill.py --dry-run  # preview first
+python3 scripts/install_skill.py --dry-run
+python3 scripts/overnight.py plan --repo .
+python3 scripts/lifecycle.py setup . --agent codex
 ```
 
-The installer copies the skill into each agent's skills directory it finds:
+Replace the dot in the last two commands with a path to your Git project. The planner lists saved work, ready Beads, local branches and open pull requests. The setup preview shows the capabilities it found, proposed jobs and approval status.
 
-| Agent | Install location | Scheduler |
+| To see | What you need |
+|---|---|
+| Local branches and saved work | A Git checkout. Recovery links live under `overnight-resume/` in the Git common directory. |
+| Ready tickets | A project with a local `.beads/` directory and the `bd` command. |
+| Open pull requests | GitHub CLI (`gh`) authenticated for the repository. |
+
+If a lookup is unavailable, check the plan’s `offline` entries before assuming the queue is empty.
+
+## How an overnight run works
+
+One scheduled job coordinates each Git project by default. The [project orchestrator (P11)](reference/pattern-library.md) gives the agent an order of work.
+
+1. **Resume unfinished work.** Check saved ticket and branch links against live pull requests, ownership and recent activity. Leave ambiguous branches and human work in progress alone. An unchanged local commit can still have a newly passing check or an outstanding delivery.
+2. **Claim ready Beads.** A ready, unassigned ticket needs no extra opt-in label. Defer work you want to keep out of the queue. The claim helper saves a recovery link before requesting an atomic claim. The agent verifies ownership before editing.
+3. **Handle maintenance.** Reuse existing updater PRs first. Apply compatible, authorized patch and minor updates in sequence when they share a lockfile. Investigate breaking upgrades and propose a migration when needed.
+4. **Reconcile known advisories.** Check whether installed versions are affected. Automatic remediation is limited to authorized, low-risk, low-severity fixes. Medium or unknown findings get a recommendation. High-severity or sensitive changes go to a person before edits.
+5. **Verify and finish.** Resolve review findings and rerun checks after changes. If one task needs a decision, save its next step and continue with independent work. Close the original ticket only when the evidence meets its acceptance criteria.
+
+Workspace locks coordinate writers. Jobs on the same host reserve reviewer slots before claiming work. Use the same verified capacity across projects with `run_lock.py reserve --slots N`. If all slots are taken, the next unit stays unclaimed.
+
+### What can merge or ship?
+
+- **Shadow mode** limits a job to observation and local bookkeeping. Set `mode = "shadow"` in the draft manifest before approval.
+- **Active mode** lets the designated integrator merge within approved scope after fresh independent review and required deterministic checks pass on the exact candidate commit. A new commit needs fresh evidence. Run `python3 scripts/verify_candidate.py --help` for the JSON format. The tool checks supplied records against a clean Git checkout. The agent must establish who produced them and whether all required checks are present.
+- **Delivery** requires separate project authority. The agent checks the destination before retrying an uncertain operation. A merged PR, a verified deployment and a closed ticket are distinct outcomes. Public store releases still require direct release-specific authorization.
+
+## Install and schedule
+
+From the NightShift checkout, install the skill for one detected agent. For example, to use Codex, set `PROJECT` to the absolute path of your project.
+
+```bash
+PROJECT="/path/to/your/project"
+python3 scripts/install_skill.py --agents codex
+python3 scripts/lifecycle.py setup "$PROJECT" --agent codex
+```
+
+The installer defaults to all detected supported skill directories if you omit `--agents`. It backs up an existing directory at the canonical path. Use `--link` for a development symlink.
+
+| Agent | What NightShift sets up | What to verify |
 |---|---|---|
-| Codex CLI | `~/.codex/skills/automation-optimizer` | native file (`automation.toml`, `rrule`) |
-| Claude Code | `~/.claude/skills/automation-optimizer` | native daemon (`scheduled-tasks/*/SKILL.md`) |
-| Gemini CLI | `~/.gemini/skills/automation-optimizer` | external cron + `gemini -p` |
-| Cursor | (no global skills dir — project `.cursor/` only) | cloud (dashboard/API) |
+| Codex CLI | `~/.codex/skills/automation-optimizer` and, on approval, a scheduled `automation.toml` | Confirm the job, working directory and schedule in Codex. |
+| Claude Code | Skill under `~/.claude/skills` and a scheduled task under `~/.claude/scheduled-tasks` | Confirm the cadence in the Claude scheduler. |
+| Gemini CLI | Skill under `~/.gemini/skills`, prompt files and a proposed cron entry | Review and install the cron entry yourself. |
+| Cursor | Cloud setup instructions only | Create the automation in Cursor. The global skill installer skips Cursor. |
 
-The install directory is always named `automation-optimizer`, even if you rename the checkout. Re-running from the checkout backs up the previous install at that path. Use `--link` to symlink instead of copy (dev mode), `--agents claude,codex` to scope.
-
-If you previously installed the skill as `nightshift` or under another checkout name, run the installer again and verify the canonical path above. Move the old copy or symlink outside the skills directory if you no longer need it.
-
-## Use
+For a **new project**, the following command approves and installs the generated jobs. It also creates a [project queue](reference/project-queue.md) if one is missing. Review the proposal first. If you need to customize the scope or start in shadow mode, use the draft workflow below instead.
 
 ```bash
-SK=~/.codex/skills/automation-optimizer/scripts
-python3 $SK/discover_agents.py                              # inventory all agents (read-only)
-python3 $SK/optimize_codex_automations.py                   # audit existing Codex jobs (dry run)
-python3 $SK/optimize_codex_automations.py --apply           # harden them (backs up first)
-python3 $SK/profile_project.py profile <repo> --out suite.toml   # propose a suite for a project
-python3 $SK/profile_project.py profile <repo> --classic-suite --out suite.toml  # separate P1-P10 jobs
-python3 $SK/profile_project.py approve --suite suite.toml        # confirm once
-python3 $SK/scaffold_suite.py --suite suite.toml --install       # materialize runnable jobs
-python3 $SK/optimize_codex_automations.py --fleet suite.toml --require-approved
+python3 scripts/lifecycle.py setup "$PROJECT" --agent codex --apply
 ```
 
-For a disposable macOS runtime proof of the approval gate, overlapping-run deferral, and run ledger, see the [scheduler walkthrough](reference/scheduler-runtime-walkthrough.md).
+<details>
+<summary>Customize a Codex manifest before installing</summary>
 
-### Lifecycle — manage one automation over time, on any agent
+Generate the draft outside the project. Use a fresh output path. The profile command also scaffolds a missing project queue under the project’s `.codex/automations/` directory.
 
 ```bash
-python3 $SK/lifecycle.py setup  <repo> --agent codex --apply                 # stand up a P11 orchestrated suite
-python3 $SK/lifecycle.py setup  <repo> --classic-suite --agent codex --apply # legacy separate-job suite
-python3 $SK/lifecycle.py add    --suite suite.toml --pattern P7 --agent codex --apply   # add one job
-python3 $SK/lifecycle.py update --suite suite.toml --id myapp-coverage-ratchet --param coverage_floor=85 --agent codex --apply
-python3 $SK/lifecycle.py remove --suite suite.toml --id myapp-code-security --agent codex --apply           # disable (reversible)
-python3 $SK/lifecycle.py remove --suite suite.toml --id myapp-code-security --purge --agent codex --apply   # archive + delete
+SUITE="$(mktemp -d)/suite.toml"
+python3 scripts/profile_project.py profile "$PROJECT" --out "$SUITE"
+cat "$SUITE"
 ```
 
-Job ids are **project-scoped** (`<project-slug>-<pattern>`, e.g. `myapp-coverage-ratchet`) because
-Codex/Claude/Gemini registries are global — run `discover_agents.py` to list the exact ids, names,
-and workspaces installed.
+Edit the draft to select the mode, schedule and write scope. Once satisfied, validate it, record your approval and preview the install.
 
-`setup` / `add` / `remove` / `update` all follow one pipeline — mutate the manifest → validate the
-fleet → gate on approval → materialize per agent. Every verb defaults to a dry run; `--apply` is the
-confirmation. `--agent all` targets Codex, Claude, Gemini, and Cursor (cron/cloud agents get the
-config emitted, never applied for you). See [`reference/lifecycle.md`](reference/lifecycle.md).
-
-## Layout
-
-```
-SKILL.md                     # the skill entry point (loaded by the agent)
-LICENSE                      # MIT
-scripts/
-  agent_adapters.py          # per-agent locations/formats/schedulers (source of truth)
-  install_skill.py           # self-installer into each agent
-  discover_agents.py         # read-only cross-agent inventory
-  optimize_codex_automations.py  # optimizer + fleet validator
-  profile_project.py         # composer: profile + approve
-  scaffold_suite.py          # composer: materialize approved jobs (Codex)
-  lifecycle.py               # lifecycle front door: setup / add / remove / update
-  agent_materializers.py     # per-agent write/disable/purge + shared template bodies
-  selftest_lifecycle.py      # end-to-end lifecycle checks
-reference/                   # contract, pattern library, suite manifest, lifecycle, agent adapters, examples
+```bash
+python3 scripts/optimize_codex_automations.py --fleet "$SUITE"
+python3 scripts/profile_project.py approve --suite "$SUITE"
+python3 scripts/scaffold_suite.py --suite "$SUITE"
 ```
 
-## Safety
+Run `python3 scripts/scaffold_suite.py --suite "$SUITE" --install` to write the approved Codex jobs.
 
-Never deploys, publishes, sends external messages, changes secrets/billing, rewrites git history, or deletes data while optimizing. Composer install is approval-gated; writing into `~/.<agent>` requires an explicit flag. For cron (Gemini) and cloud (Cursor) schedulers the tooling emits the command/config for you to apply — it never edits cron or creates cloud resources itself.
+</details>
 
-## License
+Verify the installed Codex jobs and all registered suites. These checks cover configuration and approval state. Check the scheduler separately to confirm that a run took place.
 
-MIT — see [LICENSE](LICENSE).
+```bash
+python3 scripts/optimize_codex_automations.py --strict
+python3 scripts/optimize_codex_automations.py --fleet --require-approved
+```
+
+## Morning report
+
+Schedule **one publisher across projects**. The first report covers the previous 24 hours. Later reports pick up from the last successful publication for that channel. The publisher reads recorded outcomes and structured approval queues. It counts unfinished items and shows new or changed decisions, keeping earlier requests as a count.
+
+An illustrative report might read like this.
+
+> **Completed (2)**
+>
+> - API — delivered: Rolled out a dependency patch and verified the running version.
+> - CLI — closed: Resumed the export fix and confirmed the missing rows are back.
+>
+> Still in progress: 1.
+>
+> **New decisions (0)**
+>
+> Nothing requires your attention.
+
+Preview the report, then write the local copy.
+
+```bash
+python3 scripts/approval_digest.py --morning
+python3 scripts/approval_digest.py --morning --write
+```
+
+The full file is `$CODEX_HOME/MORNING-DIGEST.md`, defaulting to `~/.codex/MORNING-DIGEST.md`. For the separate, editable approvals queue, `python3 scripts/approval_digest.py --write` produces `DAILY-APPROVALS.md`.
+
+### Optional email
+
+Configure a working `/usr/sbin/sendmail`, one approved recipient in `AO_DIGEST_EMAIL` and `AO_DIGEST_EXTERNAL_OPTIN=1` in the scheduler environment. Use shareable summaries and decision text. The email shortens long sections and leaves the full report local.
+
+To **print** a daily 06:40 schedule, choose one of the following. Neither command installs the schedule or sends mail.
+
+```bash
+python3 scripts/approval_digest.py --morning --channel email --emit-launchd
+python3 scripts/approval_digest.py --morning --channel email --emit-cron
+```
+
+To **submit an email now**, run `python3 scripts/approval_digest.py --morning --write --channel email`. Local and email publication track success separately. A failed mail submission leaves the local report available. An uncertain submission blocks another attempt that day, so check the mail queue before intervening. A successful handoff to sendmail cannot confirm inbox delivery.
+
+## Upgrading
+
+Pulling the latest source leaves copied skills and existing scheduled prompts unchanged. If you installed with `--link`, the linked skill follows your checkout.
+
+1. Inventory jobs with `python3 scripts/discover_agents.py`. Audit Codex prompts with `python3 scripts/optimize_codex_automations.py`. Both commands are read-only by default.
+2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions.
+3. **Protocol 7 includes execution mode in approval fingerprints.** Review and reapprove existing manifests before reinstalling. To track a live Codex job without rewriting its prompt, see [lifecycle adoption](reference/lifecycle.md).
+4. Verify the installed jobs and scheduler. A [disposable walkthrough](reference/scheduler-runtime-walkthrough.md) covers approval checks, overlapping runs and the ledger on macOS.
+
+## Manage and inspect
+
+Use [lifecycle commands](reference/lifecycle.md) to add, update or remove individual jobs. Preview changes before adding `--apply`. Removal disables a job by default. The explicit `--purge` option archives state and deletes the job directory. Choose `--classic-suite` during setup for separate jobs instead of the default project coordinator.
+
+[Skill instructions](SKILL.md) · [Agent adapters](reference/agent-adapters.md) · [Suite format](reference/suite-manifest.md) · [Operating rules](reference/optimizer-contract.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
