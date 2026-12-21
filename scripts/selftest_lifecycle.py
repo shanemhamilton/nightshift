@@ -181,6 +181,16 @@ def main() -> int:
               classic_integ is not None and classic_integ.get("mode") == "active"
               and classic_integ.get("template_version") == PP2.TEMPLATE_VERSION,
               classic_integ)
+        for role, rendered in [
+            ("P11", prompt),
+            ("P3", LC.tomllib.loads(integ_toml.read_text())["prompt"]),
+            ("P4", LC.tomllib.loads((autos / "demo-app-leftover-resolver" / "automation.toml").read_text())["prompt"]),
+        ]:
+            check(f"{role} investigates uncertainty and retains follow-up",
+                  all(step in rendered for step in ("Trace the ticket", "testable acceptance criterion",
+                      "smallest reversible step", "Never alter human or unverified work",
+                      "retry it next run", "with a recommendation"))
+                  and "leave ambiguous refs untouched" not in rendered)
         check("producer sidecars created",
               (autos / "demo-app-coverage-ratchet" / "memory.md").is_file())
         docs_toml = autos / "demo-app-docs-sync" / "automation.toml"

@@ -42,7 +42,7 @@ def test_plan_offline_and_candidate_dedupe(root: Path) -> None:
     repo.mkdir()
     (repo / ".git").mkdir()
     (repo / ".beads").mkdir()
-    resume = {"id": "NS-2", "ref": "branch", "next": "continue"}
+    resume = {"id": "NS-2", "ref": "work", "next": "continue"}
     ready = [
         {"id": "NS-1", "status": "open", "priority": 1},
         {"id": "NS-2", "status": "open"},
@@ -62,22 +62,24 @@ def test_plan_offline_and_candidate_dedupe(root: Path) -> None:
             return result(json.dumps([{"number": 10, "title": "Owned", "author": {"login": "me"}, "url": "https://example/pr/10"}]))
         if argv[:3] == ["gh", "pr", "list"]:
             return result(json.dumps([
-                {"number": 11, "title": "Bump deps", "author": {"login": "dependabot[bot]"}, "url": "https://example/pr/11"},
-                {"number": 12, "title": "Other work", "author": {"login": "someone"}, "url": "https://example/pr/12"},
+                {"number": 11, "headRefOid": "bbb", "headRefName": "other", "title": "Bump deps", "author": {"login": "dependabot[bot]"}, "url": "https://example/pr/11"},
+                {"number": 12, "headRefOid": "ccc", "headRefName": "work", "title": "Other work", "author": {"login": "someone"}, "url": "https://example/pr/12"},
             ]))
-        if argv[:2] == ["git", "branch"] and "--format=%(refname:short)" in argv:
-            return result("main\nwork\n")
-        if argv[:3] == ["git", "branch", "--show-current"]:
-            return result("work")
+        if argv[:2] == ["git", "for-each-ref"]:
+            return result("main aaa  \nwork bbb *\n")
         raise AssertionError(argv)
 
     with patch.dict(os.environ, {"BEADS_DIR": "/wrong", "BD_DB": "/wrong"}), patch.object(overnight, "call", side_effect=fake), \
-         patch.object(overnight, "resumes", return_value=[resume]):
+         patch.object(overnight, "resumes", return_value=[resume, dict(resume, id="NS-5")]):
         report = overnight.run_plan(repo)
     assert [item["id"] for item in report["ready_beads"]] == ["NS-1"]
     assert {pr["number"] for pr in report["pull_requests"]} == {10, 11, 12}
-    assert report["pull_requests"][0]["ownership"] == "authored by current GitHub user"
-    assert report["pull_requests"][1]["ownership"].startswith("ambiguous")
+    prs = {pr["number"]: pr for pr in report["pull_requests"]}
+    assert prs[10]["ownership"] == "authored by current GitHub user"
+    assert prs[11]["ownership"].startswith("ambiguous")
+    assert prs[11]["local_head_matches"] == ["work"]
+    assert prs[12]["local_head_matches"] == []
+    assert report["local_branches"][1]["saved_ticket_ids"] == ["NS-2", "NS-5"]
     assert report["pull_requests"][2]["candidate_reason"] == "open PR"
     assert report["local_branches"][1]["current"] is True
     assert not report["offline"]
@@ -105,7 +107,7 @@ def test_missing_local_beads_fails_closed(root: Path) -> None:
     repo.mkdir()
     (repo / ".git").mkdir()
     with patch.object(overnight, "git", return_value=str(root / "common")), \
-         patch.object(overnight, "call", return_value=result("[]")) as mocked, \
+         patch.object(overnight, "call", side_effect=lambda argv, **kw: result("[]" if argv[0] == "gh" else "")) as mocked, \
          patch.object(overnight, "resumes", return_value=[]):
         report = overnight.run_plan(repo)
     assert any(".beads directory missing" in line for line in report["offline"])

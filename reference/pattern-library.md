@@ -10,6 +10,10 @@ Conventions used below:
 
 ---
 
+## Investigating unclear work
+
+P11, P3 and P4 trace unclear tasks through tracker links, discussion, commits and tests. Verify current behavior against a concrete acceptance criterion. Check ownership separately and protect active edits. Take the smallest reversible step within the job’s authority. Keep evidence and the next action on the original thread for retry. Bring a recommendation to the user only when their decision is essential.
+
 ## P11 — project night orchestrator  (phase: integrator, merge_authority: TRUE — default)
 Coordinates the whole project as one scheduled job. This is the default suite shape because it avoids same-project jobs waking up inside each other's workspace-lock windows.
 
@@ -59,7 +63,7 @@ From Example 3. The sole merge authority. Turns the night's produced work into a
 - **adaptive body:**
   - For every branch/ticket handed off this night, merge to the default branch **only what can be safely merged** (gates pass, no conflicts, clear ownership). Then push.
   - Clean the repo so future work starts from a clean default branch (resolve stray state per project rules).
-  - **If code cannot be safely merged, classify exactly why** (conflict | failing gate | ambiguous ownership | blocked) and leave a concrete tracker follow-up — never force the merge.
+  - **Investigate and resolve uncertainty before deferring.** If a merge remains blocked, record why (conflict | failing gate | ambiguous ownership | blocked) and leave a concrete tracker follow-up — never force the merge.
   - Anything irreversible beyond a normal gated merge (history rewrite, force-push, deploy) goes to the approval queue (AO-18), not executed.
 
 ## P4 — leftover resolver  (phase: janitor, merge_authority: false)
