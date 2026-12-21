@@ -152,6 +152,9 @@ def main() -> int:
         check("P11 recovers work and requires independent proof before delivery",
               all(token in prompt for token in ("overnight.py plan", "verify_candidate.py",
                   "run_lock.py reserve", "After a verified merge", "--item", "bd update")))
+        check("P11 keeps pre-claim investigation out of the resume store",
+              "Never create a resume link before claiming" in prompt
+              and "Recheck readiness next run" in prompt)
         shadow = dict(orch_job, mode="shadow", params={**orch_job["params"], "gate_mode": "active"})
         shadow_prompt = LC.MAT.build_prompt(shadow, str(orch_toml.parent))
         check("shadow overrides stale active params and has no mutating task body",
@@ -181,6 +184,16 @@ def main() -> int:
               classic_integ is not None and classic_integ.get("mode") == "active"
               and classic_integ.get("template_version") == PP2.TEMPLATE_VERSION,
               classic_integ)
+        for role, rendered in [
+            ("P11", prompt),
+            ("P3", LC.tomllib.loads(integ_toml.read_text())["prompt"]),
+            ("P4", LC.tomllib.loads((autos / "demo-app-leftover-resolver" / "automation.toml").read_text())["prompt"]),
+        ]:
+            check(f"{role} investigates uncertainty and retains follow-up",
+                  all(step in rendered for step in ("Trace the ticket", "testable acceptance criterion",
+                      "smallest reversible step", "Never alter human or unverified work",
+                      "retry it next run", "with a recommendation"))
+                  and "leave ambiguous refs untouched" not in rendered)
         check("producer sidecars created",
               (autos / "demo-app-coverage-ratchet" / "memory.md").is_file())
         docs_toml = autos / "demo-app-docs-sync" / "automation.toml"

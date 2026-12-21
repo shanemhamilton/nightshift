@@ -28,19 +28,25 @@ Replace the dot in the last two commands with a path to your Git project. The pl
 | Ready tickets | A project with a local `.beads/` directory and the `bd` command. |
 | Open pull requests | GitHub CLI (`gh`) authenticated for the repository. |
 
-If a lookup is unavailable, check the plan’s `offline` entries before assuming the queue is empty.
+The plan lists saved ticket IDs for each local branch and matches PRs to local branches by exact commit. These links guide the investigation. They do not grant permission to edit. If a lookup is unavailable, check the plan’s `offline` entries before assuming the queue is empty.
 
 ## How an overnight run works
 
 One scheduled job coordinates each Git project by default. The [project orchestrator (P11)](reference/pattern-library.md) gives the agent an order of work.
 
-1. **Resume unfinished work.** Check saved ticket and branch links against live pull requests, ownership and recent activity. Leave ambiguous branches and human work in progress alone. An unchanged local commit can still have a newly passing check or an outstanding delivery.
+1. **Cut through ambiguity.** Trace rough tickets and unfinished branches through PR discussions, commits, tests and current behavior. Define what success looks like, check whether the work already landed and take the smallest reversible step within scope. Verify ownership before editing. Investigate in a separate checkout when someone else is still working.
 2. **Claim ready Beads.** A ready, unassigned ticket needs no extra opt-in label. Defer work you want to keep out of the queue. The claim helper saves a recovery link before requesting an atomic claim. The agent verifies ownership before editing.
 3. **Handle maintenance.** Reuse existing updater PRs first. Apply compatible, authorized patch and minor updates in sequence when they share a lockfile. Investigate breaking upgrades and propose a migration when needed.
 4. **Reconcile known advisories.** Check whether installed versions are affected. Automatic remediation is limited to authorized, low-risk, low-severity fixes. Medium or unknown findings get a recommendation. High-severity or sensitive changes go to a person before edits.
 5. **Verify and finish.** Resolve review findings and rerun checks after changes. If one task needs a decision, save its next step and continue with independent work. Close the original ticket only when the evidence meets its acceptance criteria.
 
 Workspace locks coordinate writers. Jobs on the same host reserve reviewer slots before claiming work. Use the same verified capacity across projects with `run_lock.py reserve --slots N`. If all slots are taken, the next unit stays unclaimed.
+
+### How much detail should I log?
+
+“CSV export drops the last row” gives the crew a starting point. It can trace a half-finished PR, compare it with the default branch and try a two-row export. If the second row disappears, the crew has a regression test to guide the fix. If the fix already landed, it checks the original ticket’s acceptance criteria before closing it.
+
+When evidence runs out, the crew records what it learned and the next check on the same thread, then picks it up again next run. Only decisions that require your authority reach the morning report, with a recommendation and the consequences.
 
 ### What can merge or ship?
 
@@ -147,7 +153,7 @@ To **submit an email now**, run `python3 scripts/approval_digest.py --morning --
 Pulling the latest source leaves copied skills and existing scheduled prompts unchanged. If you installed with `--link`, the linked skill follows your checkout.
 
 1. Inventory jobs with `python3 scripts/discover_agents.py`. Audit Codex prompts with `python3 scripts/optimize_codex_automations.py`. Both commands are read-only by default.
-2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions.
+2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions, including the investigation steps in template version 4.
 3. **Protocol 7 includes execution mode in approval fingerprints.** Review and reapprove existing manifests before reinstalling. To track a live Codex job without rewriting its prompt, see [lifecycle adoption](reference/lifecycle.md).
 4. Verify the installed jobs and scheduler. A [disposable walkthrough](reference/scheduler-runtime-walkthrough.md) covers approval checks, overlapping runs and the ledger on macOS.
 

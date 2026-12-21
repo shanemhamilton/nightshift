@@ -166,14 +166,24 @@ def run_plan(repo: Path) -> dict[str, Any]:
                 report["pull_requests"].append(pr)
         except (json.JSONDecodeError, ValueError) as exc:
             report["offline"].append(f"gh returned unusable JSON: {exc}")
-    branches = call(["git", "branch", "--format=%(refname:short)"], cwd=repo)
+    branches = call(["git", "for-each-ref", "--format=%(refname:strip=2) %(objectname) %(HEAD)",
+                     "refs/heads/"], cwd=repo)
     if branches.returncode:
         report["offline"].append("local branch discovery unavailable")
     else:
-        current = git(repo, "branch", "--show-current")
-        report["local_branches"] = [{"name": branch, "current": branch == current,
-                                     "ownership": "ambiguous; inspect before acting"}
-                                    for branch in branches.stdout.splitlines() if branch.strip()]
+        by_sha: dict[str, list[str]] = {}
+        for row in branches.stdout.splitlines():
+            branch, sha, marker = row.split(" ", 2)
+            by_sha.setdefault(sha, []).append(branch)
+            tickets = [item["id"] for item in report["resumptions"] if item["ref"] == branch]
+            report["local_branches"].append({
+                "name": branch, "current": marker == "*", "head_sha": sha,
+                "saved_ticket_ids": tickets,
+                "ownership": "ambiguous; investigate ticket, history and active worktrees",
+            })
+        # Names can collide across forks. Even identical commits are leads, never permission.
+        for pr in report["pull_requests"]:
+            pr["local_head_matches"] = by_sha.get(pr.get("headRefOid"), [])
     return report
 
 
