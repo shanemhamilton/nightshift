@@ -541,6 +541,11 @@ def test_morning_digest_and_email_idempotency(root: Path) -> None:
         check("timeout leaves submission uncertain and blocks duplicate mail",
               AD._publish_morning(timeout, True, "email") == AD._publish_morning(timeout, True, "email") == 1
               and send.call_count == 4)
+        interrupted = root / "interrupted"
+        send.side_effect = subprocess.CalledProcessError(-9, "sendmail")
+        check("signal after possible acceptance blocks duplicate mail",
+              AD._publish_morning(interrupted, True, "email") == AD._publish_morning(interrupted, True, "email") == 1
+              and send.call_count == 5)
         send.reset_mock()
         os.environ["AO_DIGEST_EMAIL"] = "test@example.com\nBcc: x@example.com"
         with mock.patch.object(AD, "_roots", return_value=[]):

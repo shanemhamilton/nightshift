@@ -648,7 +648,12 @@ def _publish_morning(home: Path, write: bool, channel: str | None) -> int:
             if channel:
                 try:
                     _send_morning_email(digest, day)
-                except (ValueError, OSError, subprocess.CalledProcessError):
+                except subprocess.CalledProcessError as exc:
+                    # A signal may have interrupted sendmail after it queued the mail.
+                    if exc.returncode > 0:
+                        pending.unlink()
+                    raise
+                except (ValueError, OSError):
                     pending.unlink()
                     raise
             pending.replace(state)
