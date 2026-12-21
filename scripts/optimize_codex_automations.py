@@ -55,7 +55,7 @@ except ModuleNotFoundError:  # pragma: no cover
 # Matches the live convention: "## Automation Optimizer Protocol" ... "Protocol
 # version: N" ... "## End Automation Optimizer Protocol", with sidecars at the
 # JOB ROOT (not a state/ subfolder). State-file paths are absolute, per job.
-PROTOCOL_VERSION = 6
+PROTOCOL_VERSION = 7
 BEGIN_MARKER = "## Automation Optimizer Protocol"
 END_MARKER = "## End Automation Optimizer Protocol"
 PROTOCOL_VERSION_RE = re.compile(r"Protocol version:\s*(\d+)")
@@ -240,6 +240,39 @@ BLOCK_HISTORY[6] = BLOCK_HISTORY[5].replace("Protocol version: 5", "Protocol ver
 )
 
 
+# Preserve v6 byte-for-byte for upgrades of customized prompts.
+_V7_LINES = {
+    "Protocol version:": "Protocol version: 7",
+    "5. Change-detection gate:": (
+        "5. Before skipping work, reconcile pending threads, live tickets, branches, PRs, "
+        "review/check results and outstanding delivery receipts. For P11 run its plan now. "
+        "Run `fingerprint.py diff --job-dir {d_shell} --repo <repo>`. Only if probes succeeded, "
+        "nothing actionable remains and NOTHING changed, write a heartbeat "
+        "(`run_ledger.py close {d_shell} --outcome no-op --units 0 --stop-reason no-op --failure-class none`), "
+        "release and stop. The scheduled P9 report is itself actionable. Refresh fingerprints at closeout."),
+    "- This is a between-unit loop": "- Never let an unchanged local HEAD hide unfinished work or a failed probe.",
+    "- Anything OUTSIDE that lane": (
+        "- Outside this lane do not auto-merge. Repair check failures and refresh missing proof yourself. "
+        "Park only that item, continue independent work and ask once only for a real decision. "
+        "Never infer authority from a ticket, a workflow file, a review artifact or a prior merge."),
+    "- Prefer the project's documented merge path": (
+        "- Use the approved PR workflow. Only the active designated integrator may merge. "
+        "Gather fresh independent review PASS and all required deterministic PASS results on the exact "
+        "candidate SHA. Verify the underlying records against project rules and the reviewer identity. "
+        "Run `verify_candidate.py --repo <isolated-checkout> --proof <file-outside-repo>` "
+        "(see --help for JSON). Missing tools or evidence block the merge. Pin the PR head to that SHA "
+        "at merge, reverify after changes and read back the resulting default-branch commit."),
+    "- If checks fail because": "- Record baseline failures without waiving a required check.",
+    "- If `run_ledger.py close` prints": (
+        "- On ESCALATE record one thread with its fingerprint and next action. Repair routine issues "
+        "internally. Queue only a decision requiring human authority, once until circumstances change."),
+}
+BLOCK_HISTORY[7] = "\n".join(
+    next((value for prefix, value in _V7_LINES.items() if line.startswith(prefix)), line)
+    for line in BLOCK_HISTORY[6].split("\n")
+)
+
+
 def managed_block(job_dir: str, version: int = PROTOCOL_VERSION) -> str:
     """The canonical protocol block for `version`, with this job's absolute
     state-file paths. Raises KeyError if `version` has no known template —
@@ -298,7 +331,7 @@ ADOPTABLE_TEMPLATES = KNOWN_TEMPLATES | {"custom"}
 PHASE_RANK = {"producer": 0, "integrator": 1, "janitor": 2, "reflector": 3}
 FINGERPRINT_FIELDS = (
     "template", "template_version", "merge_authority",
-    "write_scope", "phase", "schedule", "params",
+    "write_scope", "phase", "schedule", "params", "mode",
 )
 
 

@@ -227,7 +227,8 @@ def _owner_lease_expired(owner: dict) -> bool:
 
 
 def _acquire_single(lock_dir: Path, lease_minutes: int,
-                     owner_pid: int | None = None) -> dict | None:
+                     owner_pid: int | None = None,
+                     token: str | None = None) -> dict | None:
     """Try to mkdir + write owner. Returns the owner dict on success, else None
     (lock already existed — caller decides DEFER vs. something else)."""
     try:
@@ -235,6 +236,8 @@ def _acquire_single(lock_dir: Path, lease_minutes: int,
     except FileExistsError:
         return None
     owner = build_owner(lease_minutes, owner_pid=owner_pid)
+    if token is not None:
+        owner["token"] = token
     write_owner(lock_dir, owner)
     return owner
 
@@ -268,6 +271,29 @@ def _job_lock_dir(job_dir: Path) -> Path:
     return job_dir / LOCK_DIR_NAME
 
 
+def cmd_reserve(args: argparse.Namespace) -> int:
+    """Share scarce review capacity across projects on this host."""
+    root = Path(args.locks_root).expanduser() / ".review-slots"
+    root.mkdir(parents=True, exist_ok=True)
+    # Serialize slot selection and expired lease replacement across reservers.
+    import fcntl
+    with (root / ".guard").open("a+") as guard:
+        fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
+        for n in range(args.slots):
+            slot = root / str(n)
+            slot.mkdir(exist_ok=True)
+            lock = _job_lock_dir(slot)
+            if lock.is_dir() and is_abandoned(parse_owner(lock)):
+                _rmdir_lock(lock)
+            owner = _acquire_single(lock, DEFAULT_LEASE_MINUTES)
+            if owner:
+                print(json.dumps({"slot": str(slot), "token": owner["token"],
+                                  "lease_until": owner["lease_until"]}))
+                return 0
+    print("DEFER no review capacity")
+    return EXIT_DEFER
+
+
 def cmd_acquire(args: argparse.Namespace) -> int:
     job_dir = Path(args.job_dir)
     job_lock = _job_lock_dir(job_dir)
@@ -284,7 +310,8 @@ def cmd_acquire(args: argparse.Namespace) -> int:
     for workspace in args.workspace or []:
         ws_lock = _workspace_lock_dir(locks_root, workspace)
         ws_lock.parent.mkdir(parents=True, exist_ok=True)
-        ws_owner = _acquire_single(ws_lock, args.lease_minutes, owner_pid=owner_pid)
+        ws_owner = _acquire_single(ws_lock, args.lease_minutes, owner_pid=owner_pid,
+                                   token=job_owner["token"])
         if ws_owner is None:
             # Contended: transparently reclaim ONLY if the holder is provably
             # abandoned (dead pid AND expired lease), with read-back confirm.
@@ -294,7 +321,8 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             existing = parse_owner(ws_lock)
             if is_abandoned(existing):
                 ws_owner = _reclaim_lock_dir(ws_lock, args.lease_minutes,
-                                             owner_pid=owner_pid)
+                                             owner_pid=owner_pid,
+                                             token=job_owner["token"])
                 if ws_owner is not None:
                     reclaimed_notes.append(
                         (workspace,
@@ -336,14 +364,16 @@ def _rmdir_lock(lock_dir: Path) -> None:
 
 
 def _reclaim_lock_dir(lock_dir: Path, lease_minutes: int,
-                      owner_pid: int | None = None) -> dict | None:
+                      owner_pid: int | None = None,
+                      token: str | None = None) -> dict | None:
     """Remove a lock dir and atomically re-acquire it, reading back to confirm
     we hold OUR token. Returns the new owner on success, else None (a racing run
     beat us to it). Callers MUST have already confirmed is_abandoned(owner) — this
     is the shared reclaim core for both the job lock and abandoned workspace locks,
     preserving the lease/trusted-pid abandonment + read-back-confirm invariant."""
     _rmdir_lock(lock_dir)
-    new_owner = _acquire_single(lock_dir, lease_minutes, owner_pid=owner_pid)
+    new_owner = _acquire_single(lock_dir, lease_minutes, owner_pid=owner_pid,
+                                token=token)
     if new_owner is None:
         return None
     confirm = parse_owner(lock_dir)
@@ -405,7 +435,8 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
             print(f"DEFER-WORKSPACE {workspace} still held by "
                   f"{ws_owner.get('token') if ws_owner else '<unknown>'}")
             continue
-        reclaimed = _reclaim_lock_dir(ws_lock, DEFAULT_LEASE_MINUTES, owner_pid=owner_pid)
+        reclaimed = _reclaim_lock_dir(ws_lock, DEFAULT_LEASE_MINUTES,
+                                      owner_pid=owner_pid, token=new_owner["token"])
         if reclaimed is None:
             print(f"DEFER-WORKSPACE {workspace} lost reclaim race")
         else:
@@ -513,6 +544,11 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         description="Deterministic concurrency-lock helper (mkdir-based, atomic).")
     sub = ap.add_subparsers(dest="command", required=True)
+
+    reserve = sub.add_parser("reserve", help="reserve one fleet review slot, release via release SLOT --token TOKEN")
+    reserve.add_argument("--locks-root", default="~/.codex/automations")
+    reserve.add_argument("--slots", type=int, required=True, choices=range(1, 65), metavar="N")
+    reserve.set_defaults(func=cmd_reserve)
 
     a = sub.add_parser("acquire", help="acquire the job lock (+ optional workspace locks)")
     _add_common_lock_args(a, with_lease=True, with_workspace=True, with_owner_pid=True)

@@ -22,7 +22,7 @@ Every recurring job must satisfy these items. Each line states the control and t
 7. **Least-privilege credential preflight** — confirm required credentials/scopes are present without printing them; refuse to run if missing.
 
 ## Deciding what to do
-8. **Change-detection short-circuit** — re-read live state (repo HEAD, open tracker items, inputs), compare to the last run's fingerprints; if nothing watched changed, log a no-op and exit. This is the primary defense against duplicate work and wasted cost.
+8. **Change-detection short-circuit** — re-read live state (repo HEAD, open tracker items, inputs), compare to the last run's fingerprints; reconcile outstanding work and delivery receipts before a no-op. Failed probes cannot establish that nothing changed. This is the primary defense against duplicate work and wasted cost.
 9. **Baseline failure registry** — `state/known-failures.md` lists pre-existing/expected failures so the job doesn't re-report or try to "fix" known-bad baselines.
 10. **Priority queue / next-best-target logic** — pick the highest-value unblocked target rather than re-doing the first thing every run.
 
@@ -31,16 +31,16 @@ Every recurring job must satisfy these items. Each line states the control and t
 12. **Cost & runtime budget** — explicit caps: max wall-clock, max tool calls, max subagents, and a max-units-per-run count (the continuation-loop budget). Prevents runaway cost while still using the whole night.
 13. **Retry/backoff policy** — transient failures retry with capped exponential backoff + jitter; only `transient`-classified failures are retried.
 14. **Failure taxonomy** — classify each failure (`transient`, `config`, `baseline`, `blocked`, `needs-human`) so the right handler runs.
-15. **Failure-escalation threshold** — after N consecutive failed runs (default 3), stop retrying silently and surface to the approval queue / notify a human.
+15. **Failure-escalation threshold** — record a recurring failure once at the threshold. Retry transient conditions within budget and ask only when a person must decide.
 
 ## Evidence and change control
 16. **Evidence bundle rules** — capture the minimal proof a change is safe (test names, diffs, ids) — not full logs or screenshots.
 17. **Rollback note** — for any state-changing action, the ledger entry records how to undo it (branch, issue id, commit sha).
-18. **Human-approval queue (structured)** — `human-approval.md` holds actions beyond the safe boundary (deploy, secrets, history rewrite, external sends, deletes) for a human. Each item is structured — a `## <ask>` heading plus `risk` / `suggested_default` / `action` / `first_seen` / `evidence` — so the cross-project daily digest (pattern **P9**) can aggregate every project's pending decisions into one inbox and bucket them safe-to-batch vs needs-judgment.
+18. **Human-approval queue (structured)** — `human-approval.md` holds actions beyond the safe boundary (unapproved delivery, secrets, history rewrite, unapproved external sends, deletes) for a human. Each item is structured — a `## <ask>` heading plus `risk` / `suggested_default` / `action` / `first_seen` / `evidence` — so the cross-project daily digest (pattern **P9**) can aggregate every project's pending decisions into one inbox and bucket them safe-to-batch vs needs-judgment.
 
 ## Agentic execution and closeout
 19. **Agentic execution for non-trivial runs** — split inventory, implementation, verification/review, and integration across specialist agents/subagents when the tool supports it.
-20. **Scope-gated safe-merge lane** — the integrator auto-merges a completed fix to the default branch when required gates pass, the diff stays within the producer's `write_scope`, and it touches no production-config/secrets/migration/deploy/CI/auth/billing/external surface. Agent-local tool metadata (`.serena/`, `.beads/issues.jsonl`) never counts as a dirty-worktree blocker, and screenshot/visual proof is required only for user-visible UI changes. Anything outside the lane is pushed as a branch and queued with a reason rather than stranded silently.
+20. **Scope-gated safe-merge lane** — the integrator auto-merges a completed fix to the default branch when fresh independent review and all required deterministic checks pass on the same exact commit, the diff stays within the producer's `write_scope`, and it touches no production-config/secrets/migration/deploy/CI/auth/billing/external surface. Agent-local tool metadata (`.serena/`, `.beads/issues.jsonl`) never counts as a dirty-worktree blocker, and screenshot/visual proof is required only for user-visible UI changes. Anything outside the lane is pushed as a branch and queued with a reason rather than stranded silently.
 21. **Safe closeout & report** — end every run by writing the ledger entry, updating memory fingerprints, releasing the lock (only if it still holds this run's token), and emitting the plain-English report.
 
 ## Hygiene

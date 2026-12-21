@@ -17,6 +17,7 @@ small (scalars + flat lists only).
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 # --- Canonical schema ---------------------------------------------------------
@@ -187,6 +188,19 @@ def _parse_legacy(text: str) -> dict:
 
 
 def _parse_text(text: str) -> dict:
+    # Machine-readable run entries are preferred by downstream automation.
+    try:
+        value = json.loads(text)
+        if isinstance(value, dict):
+            record = blank_record()
+            record.update({key: value[key] for key in SCHEMA_FIELDS if key in value})
+            record["items"] = value.get("items", [])
+            record["schema"] = "json"
+            record["raw"] = text
+            record["prose"] = ""
+            return record
+    except (json.JSONDecodeError, TypeError):
+        pass
     for parser in (_parse_frontmatter, _parse_template):
         try:
             result = parser(text)

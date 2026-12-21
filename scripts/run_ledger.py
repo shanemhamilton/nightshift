@@ -33,6 +33,7 @@ Stdlib only (Python 3.11+): argparse, pathlib, re, sys, datetime.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from datetime import datetime, timezone
@@ -59,6 +60,9 @@ NEUTRAL_FAILURE_CLASSES = {
     "blocked-by-lock",
     "blocked-by-workspace-lock",
     "duplicate-start",
+    # Routine transient conditions are recorded but do not consume the
+    # escalation budget; the scheduler can retry them on its normal cadence.
+    "network", "network-error", "transient", "retryable",
 }
 COUNTER_ACTIONS = {"auto", "failure", "neutral", "success"}
 DEFAULT_THRESHOLD = 3
@@ -131,6 +135,7 @@ def _build_record(args: argparse.Namespace, now: datetime, runtime_s: int | None
     record["merged_shas"] = list(args.merged or [])
     record["branches"] = list(args.branch or [])
     record["tracker_ids"] = list(args.tracker or [])
+    record["items"] = list(getattr(args, "items", []) or [])
     return record
 
 
@@ -157,6 +162,13 @@ def _write_run_files(job_dir: Path, record: dict, prose: str, now: datetime) -> 
     runs_dir.mkdir(parents=True, exist_ok=True)
     entry_path = _unique_entry_path(runs_dir, _timestamp_slug(now))
     entry_path.write_text(rendered, encoding="utf-8")
+
+    # JSON is the machine-readable handoff for morning automation. Keep the
+    # Markdown sidecar as the stable human-facing and legacy format.
+    json_path = entry_path.with_suffix(".json")
+    pending = entry_path.with_suffix(".tmp")
+    pending.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    pending.replace(json_path)
 
     (job_dir / LAST_RUN_NAME).write_text(rendered, encoding="utf-8")
 
@@ -294,8 +306,14 @@ def cmd_close(args: argparse.Namespace) -> int:
         counter_action, prev_failures, prev_last_success, record["when"]
     )
     _update_memory_counters(job_dir, consecutive_failures, last_success)
+    if counter_action == "success":
+        (job_dir / ".last-escalation").unlink(missing_ok=True)
 
-    if counter_action == "failure" and consecutive_failures >= args.threshold:
+    escalation_key = f"{args.threshold}|{args.failure_class}|{args.stop_reason}"
+    escalation_marker = job_dir / ".last-escalation"
+    repeated_escalation = escalation_marker.is_file() and escalation_marker.read_text(encoding="utf-8").strip() == escalation_key
+    if counter_action == "failure" and consecutive_failures >= args.threshold and not repeated_escalation:
+        escalation_marker.write_text(escalation_key + "\n", encoding="utf-8")
         print(
             f"ESCALATE: {consecutive_failures} consecutive failures "
             f"(failure_class={args.failure_class}, stop_reason={args.stop_reason}) "
@@ -333,6 +351,8 @@ def main(argv: list[str]) -> int:
                     help="branch touched this run (repeatable)")
     c.add_argument("--tracker", action="append", default=None,
                     help="tracker/issue id touched this run (repeatable)")
+    c.add_argument("--item", action="append", default=[], metavar="JSON",
+                    help="repeatable JSON object: id, summary, stage, evidence")
     c.add_argument("--notes", default="", help="free-text prose for the run entry")
     c.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD,
                     help=f"consecutive-failure escalation threshold (default: {DEFAULT_THRESHOLD})")
@@ -342,6 +362,28 @@ def main(argv: list[str]) -> int:
     c.set_defaults(func=cmd_close)
 
     args = ap.parse_args(argv)
+    if args.command == "close":
+        parsed_items = []
+        for raw in args.item:
+            try:
+                item = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                ap.error(f"invalid --item JSON: {exc}")
+            if not isinstance(item, dict):
+                raise SystemExit("--item must be a JSON object")
+            required = {"id", "summary", "stage", "evidence"}
+            if not required <= item.keys():
+                raise SystemExit("--item requires id, summary, stage, and evidence")
+            if not all(isinstance(item[key], str) for key in required):
+                raise SystemExit("--item fields must be strings")
+            if not item["id"].strip() or not item["summary"].strip():
+                ap.error("--item needs an ID and a summary")
+            if item["stage"] not in {"merged", "delivered", "closed", "pending"}:
+                raise SystemExit("--item stage must be merged, delivered, closed, or pending")
+            if item["stage"] != "pending" and not item["evidence"].strip():
+                raise SystemExit("verified completion stages require evidence")
+            parsed_items.append({key: item[key] for key in ("id", "summary", "stage", "evidence")})
+        args.items = parsed_items
     try:
         return args.func(args)
     except (OSError, ValueError) as exc:

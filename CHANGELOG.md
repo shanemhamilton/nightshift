@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Recover unfinished Beads and PRs, coordinate reviewer capacity and handle compatible dependency updates and known advisories.
+- Check review and test evidence against the live commit before integration. Protocol 7 separates authorized delivery from merge authority.
+- Publish one outcomes-first morning report across projects with optional email and retry handling.
+
+### Changed
+
+- Approval fingerprints include execution mode. Reapprove suites before reinstalling. Shadow jobs now observe only.
+- Workspace locks share the job token so release and rollback clear the correct locks.
+
 ### Fixed
 
 - Install and discover Automation Optimizer at the same path regardless of the checkout name.

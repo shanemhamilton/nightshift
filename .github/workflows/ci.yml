@@ -17,14 +17,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run selftest_lifecycle
-        run: python3 scripts/selftest_lifecycle.py
-
-      - name: Run selftest_optimizer
-        run: python3 scripts/selftest_optimizer.py
-
-      - name: Run selftest_state
-        run: python3 scripts/selftest_state.py
-
-      - name: Run selftest_digest
-        run: python3 scripts/selftest_digest.py
+      - name: Run all NightShift self-tests
+        run: |
+          for test in scripts/selftest_*.py; do
+            python3 "$test"
+          done
