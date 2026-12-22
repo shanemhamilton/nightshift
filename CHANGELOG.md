@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Template version 7 supports headless handoffs across Codex, Claude Code and Antigravity when usage runs low. The router preserves role requirements and stops automatic retries after possible side effects.
 - Recover unfinished Beads and PRs, coordinate reviewer capacity and handle compatible dependency updates and known advisories.
 - Check review and test evidence against the live commit before integration. Protocol 7 separates authorized delivery from merge authority.
 - Publish one outcomes-first morning report across projects with optional email and retry handling.
