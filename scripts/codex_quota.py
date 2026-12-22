@@ -62,10 +62,11 @@ def _allowance(result: dict) -> tuple[float | None, float | None]:
         remaining.append(max(0, 100 - used) / 100)
         if used >= 100:
             reset = window.get("resetsAt")
-            exhausted_resets.append(float(reset) if type(reset) is int and 0 < reset < 2**63 else None)
+            if type(reset) is int and 0 < reset < 2**63:
+                exhausted_resets.append(float(reset))
 
-    # Every exhausted window must reset before another run can use the allowance.
-    reset_at = max(exhausted_resets) if exhausted_resets and None not in exhausted_resets else None
+    # An unknown reset cannot shorten a known pause. Re-probe after it ends.
+    reset_at = max(exhausted_resets, default=None)
     return (0.0 if blocked else min(remaining, default=None), reset_at)
 
 

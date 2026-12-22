@@ -89,6 +89,8 @@ class QuotaProbeTest(unittest.TestCase):
         }
         self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (0.0, 500))
         quota["rateLimits"]["secondary"]["resetsAt"] = None
+        self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (0.0, 200))
+        quota["rateLimits"]["primary"]["resetsAt"] = None
         self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (0.0, None))
 
     def test_included_usage_denial(self):
