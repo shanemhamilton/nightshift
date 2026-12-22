@@ -120,6 +120,19 @@ class ClassificationTest(unittest.TestCase):
         interrupted = limited | dict(num_turns=2)
         self.assertEqual(router.classify("claude", 1, json.dumps(interrupted)), ("interrupted", ""))
 
+    def test_claude_utilization_thresholds(self):
+        for focused, used, pause, low in [("0", .86, 0, 3000), ("1", .69, 0, 0),
+                                          ("1", .70, 3000, 0)]:
+            stream = event_stream(
+                {"type": "rate_limit_event", "rate_limit_info": {"utilization": used, "resetsAt": 3000}},
+                {"type": "result", "is_error": False, "subtype": "success", "result": "ok"})
+            route = {"host": "claude"}
+            with patch.object(router.subprocess, "Popen") as proc:
+                proc.return_value.communicate.return_value = (stream.encode(), None)
+                proc.return_value.returncode = 0
+                router.invoke([], route, ".", "", {"NIGHTSHIFT_FOCUSED": focused}, 10)
+            self.assertEqual((route["pause"], route["low"]), (pause, low))
+
     def test_claude_stream_observes_all_windows_and_protects_tool_calls(self):
         info = {"status": "allowed", "unifiedWindows": {
             "five_hour": {"utilization": .86, "resetsAt": 1500},

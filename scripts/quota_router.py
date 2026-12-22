@@ -269,7 +269,7 @@ def invoke(cmd, route, repo, packet, env, seconds):
         info = claude_result(output)[1]
         threshold = 1 - FOCUSED_RESERVE if focused_enabled(env) else .95
         route["pause"] = claude_pause(info, threshold)
-        route["low"] = claude_pause(info, max(threshold, .85))
+        route["low"] = claude_pause(info, .85)
     return classify(route["host"], proc.returncode, output)
 
 
