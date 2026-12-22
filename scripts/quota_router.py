@@ -274,6 +274,10 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
         if left < 1:
             return "timeout", "", history
         host = route["host"]
+        # A worker may have exhausted this bucket while a prior route ran.
+        marker = state / (route["bucket"] + ".until")
+        if marker.exists() and float(marker.read_text()) > time.time():
+            continue
         try:
             result, answer = execute(route, role, repo, packet, env, left)
         except (ValueError, KeyError, TypeError, AttributeError, OSError):

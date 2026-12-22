@@ -225,6 +225,15 @@ class DispatchTest(unittest.TestCase):
         with patch.object(router.time, "time", return_value=3001):
             self.assertEqual(self.dispatch(providers=("claude", "agl"))[2][0]["host"], "claude")
 
+    def test_delayed_route_observes_another_workers_pause(self):
+        self.remaining["codex"] = .10
+        def limited(route, *args):
+            router.remember(self.state, "codex.until", router.time.time()+300)
+            return "limited", ""
+        self.execute.side_effect = limited
+        self.assertEqual(self.dispatch(providers=("codex", "claude"))[0], "deferred")
+        self.execute.assert_called_once()
+
     def test_known_reset_survives_a_later_unknown_balance(self):
         self.inspect.side_effect = [("/mock/codex", 0., 4600), ("/mock/codex", None, None)]
         with patch.object(router.time, "time", return_value=1000):
