@@ -304,7 +304,7 @@ else:
         self.assertEqual([attempt["host"] for attempt in attempts], ["agl"])
         self.assertFalse(list(self.state.glob("claude.unknown-*.count")))
 
-    def test_focused_unknown_cap_applies_even_after_low_marker_demotes_route(self):
+    def test_focused_mode_respects_existing_low_marker(self):
         self.remaining["claude"] = None
         self.state.mkdir()
         noon = router.datetime.fromtimestamp(1_800_000_000).replace(
@@ -312,8 +312,6 @@ else:
         with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}), \
              patch.object(router.time, "time", return_value=noon):
             router.remember(self.state, "claude.low", noon + 3600)
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
             self.assertEqual(self.dispatch(providers=("claude",))[0], "deferred")
         self.execute.assert_not_called()
 

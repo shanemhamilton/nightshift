@@ -107,7 +107,7 @@ def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
                       else "low" if remaining <= .15 else "ready")
             low_marker = state / (bucket + ".low")
             if remaining is None and low_marker.exists() and float(low_marker.read_text()) > time.time():
-                status = "low"
+                status = "reserve" if focused_enabled(env) else "low"
             row.update(status=status, executable=exe, remaining=remaining, reset=reset)
         except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError):
             row.update(status="unavailable")
