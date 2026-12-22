@@ -69,7 +69,7 @@ def _allowance(result: dict) -> tuple[float | None, float | None]:
     return (0.0 if blocked else min(remaining, default=None), reset_at)
 
 
-def probe(executable: str, env: dict) -> tuple[float | None, float | None]:
+def probe(executable: str, env: dict, deadline: float = float("inf")) -> tuple[float | None, float | None]:
     """Return minimum remaining fraction and reset epoch, or unknown values.
 
     Raise ValueError unless the CLI confirms ChatGPT authentication. The account
@@ -85,7 +85,7 @@ def probe(executable: str, env: dict) -> tuple[float | None, float | None]:
             stderr=subprocess.DEVNULL,
         ) as process:
             try:
-                responses = _responses(process.stdout.fileno(), time.monotonic() + _TIMEOUT_SECONDS)
+                responses = _responses(process.stdout.fileno(), min(deadline, time.monotonic() + _TIMEOUT_SECONDS))
 
                 def send(method, request_id=None, params=None):
                     message = {"method": method}

@@ -45,7 +45,7 @@ def environment():
     return env
 
 
-def inspect_host(host, model, env):
+def inspect_host(host, model, env, deadline=float("inf")):
     exe = shutil.which(host, path=env.get("PATH"))
     if host == "agl" and not exe:
         exe = shutil.which("agy", path=env.get("PATH"))
@@ -53,12 +53,15 @@ def inspect_host(host, model, env):
         raise ValueError("missing CLI")
 
     def query(*args):
+        timeout = min(8, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("probe deadline")
         return subprocess.run([exe, *args], env=env, stdin=subprocess.DEVNULL, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=8, check=True).stdout
+                              timeout=timeout, check=True).stdout
 
     if host == "codex":
-        return exe, *codex_quota.probe(exe, env)
+        return exe, *codex_quota.probe(exe, env, deadline)
     if host == "claude":
         info = json.loads(query("auth", "status"))
         if (info.get("loggedIn") is not True or info.get("authMethod") != "claude.ai"
@@ -80,8 +83,10 @@ def inspect_host(host, model, env):
     return exe, min(b["remaining_fraction"] for b in buckets), max(resets, default=None)
 
 
-def routes(role, providers, state, env):
+def routes(role, providers, state, env, deadline=float("inf")):
     for host in providers:
+        if time.monotonic() >= deadline:
+            return
         model = MODELS[role][HOSTS.index(host)]
         bucket = ("agl-gemini" if model.startswith("gemini") else host)
         marker = state / (bucket + ".until")
@@ -90,7 +95,7 @@ def routes(role, providers, state, env):
             if marker.exists() and (until := float(marker.read_text())) > time.time():
                 yield dict(row, status="cooldown", reset=until)
                 continue
-            exe, remaining, reset = inspect_host(host, model, env)
+            exe, remaining, reset = inspect_host(host, model, env, deadline)
             status = ("unknown" if remaining is None else "reserve" if remaining <= .05
                       else "low" if remaining <= .15 else "ready")
             low_marker = state / (bucket + ".low")
@@ -202,7 +207,7 @@ def invoke(cmd, route, repo, packet, env, seconds):
     try:
         out, _ = proc.communicate(packet.encode(), timeout=seconds)
     except subprocess.TimeoutExpired:
-        for sig, grace in [(signal.SIGINT, 15), (signal.SIGTERM, 5), (signal.SIGKILL, 5)]:
+        for sig, grace in [(signal.SIGINT, 15), (signal.SIGTERM, 5)]:
             try:
                 os.killpg(proc.pid, sig)
                 proc.wait(timeout=grace)
@@ -211,6 +216,16 @@ def invoke(cmd, route, repo, packet, env, seconds):
                 break
             except subprocess.TimeoutExpired:
                 continue
+        # The CLI can exit before its descendants. A surviving child may still
+        # own the stdout pipe or have redirected it and continued editing.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        proc.stdout.close()
+        if not proc.stdin.closed:
+            proc.stdin.close()
         return "timeout", ""
     output = out.decode(errors="replace")
     if route["host"] == "claude":
@@ -234,11 +249,14 @@ def remember(state, name, until):
         os.replace(tmp.name, path)
 
 
-def preferred(options):
+def preferred(options, state):
     """Probe lazily so a healthy primary doesn't pay for other CLI startups."""
     low = []
     for route in options:
-        if route["status"] == "low":
+        if route["status"] == "reserve":
+            reset = route["reset"] or 0
+            remember(state, route["bucket"] + ".until", reset if reset > time.time() else time.time() + 900)
+        elif route["status"] == "low":
             low.append(route)
         elif route["status"] in ("ready", "unknown"):
             yield route
@@ -251,7 +269,7 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
     deadline = time.monotonic() + seconds
     env = environment()
     history = []
-    for route in preferred(routes(role, providers, state, env)):
+    for route in preferred(routes(role, providers, state, env, deadline), state):
         left = int(deadline - time.monotonic())
         if left < 1:
             return "timeout", "", history
@@ -268,7 +286,7 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
         remember(state, route["bucket"] + ".low", route.get("low", 0))
         if result != "limited":
             return result, answer, history
-    return "deferred", "", history
+    return ("timeout" if time.monotonic() >= deadline else "deferred"), "", history
 
 
 def main():

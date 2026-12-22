@@ -2,6 +2,8 @@
 """Exercise subscription routing with mock CLIs and a temporary cooldown directory."""
 
 import json
+import sys
+import signal
 import os
 from pathlib import Path
 import subprocess
@@ -27,7 +29,7 @@ class HostInspectionTest(unittest.TestCase):
         with patch.object(router.codex_quota, "probe", return_value=(0.24, None)) as probe:
             self.assertEqual(router.inspect_host("codex", "gpt-6-luna", self.env),
                              ("/mock/bin/codex", 0.24, None))
-            probe.assert_called_once_with("/mock/bin/codex", self.env)
+            probe.assert_called_once_with("/mock/bin/codex", self.env, float("inf"))
             probe.side_effect = ValueError("unverified subscription")
             with self.assertRaises(ValueError):
                 router.inspect_host("codex", "gpt-6-luna", self.env)
@@ -72,6 +74,15 @@ class HostInspectionTest(unittest.TestCase):
         usage["status"] = "ERROR"
         with self.assertRaises(ValueError):
             router.inspect_host("agl", gemini, self.env)
+
+    def test_agl_second_probe_uses_remaining_time(self):
+        model = router.MODELS["routine"][2]
+        self.run.return_value.stdout = model
+        with patch.object(router.time, "monotonic", side_effect=[100, 105]):
+            with self.assertRaises(TimeoutError):
+                router.inspect_host("agl", model, self.env, 105)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertEqual(self.run.call_args.kwargs["timeout"], 5)
 
     def test_missing_cli_is_unavailable(self):
         self.which.side_effect = None
@@ -144,7 +155,7 @@ class DispatchTest(unittest.TestCase):
         self.other_repo.mkdir()
         self.inspect = self.enterContext(patch.object(router, "inspect_host"))
         self.remaining = {host: 0.5 for host in router.HOSTS}
-        self.inspect.side_effect = lambda host, model, env: ("/mock/bin/" + host, self.remaining[host], None)
+        self.inspect.side_effect = lambda host, model, env, deadline: ("/mock/bin/" + host, self.remaining[host], None)
         self.execute = self.enterContext(patch.object(router, "execute", return_value=("ok", "result")))
 
     def dispatch(self, role="worker", repo=None, providers=router.HOSTS):
@@ -213,6 +224,42 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(self.dispatch(providers=("claude", "agl"))[2][0]["host"], "agl")
         with patch.object(router.time, "time", return_value=3001):
             self.assertEqual(self.dispatch(providers=("claude", "agl"))[2][0]["host"], "claude")
+
+    def test_known_reset_survives_a_later_unknown_balance(self):
+        self.inspect.side_effect = [("/mock/codex", 0., 4600), ("/mock/codex", None, None)]
+        with patch.object(router.time, "time", return_value=1000):
+            for repo in (self.repo, self.other_repo):
+                self.assertEqual(self.dispatch(repo=repo, providers=("codex",))[0], "deferred")
+        self.execute.assert_not_called()
+        self.assertEqual(self.inspect.call_count, 1)
+        with patch.object(router.time, "time", return_value=4601):
+            self.assertEqual(self.dispatch(providers=("codex",))[0], "ok")
+
+    def test_probe_budget_includes_unavailable_hosts(self):
+        clock = [0.]
+        def slow(*args):
+            clock[0] += 7
+            raise ValueError("offline")
+        self.inspect.side_effect = slow
+        with patch.object(router.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(router.dispatch(self.repo, "task", "worker", 5, self.state)[0], "timeout")
+        self.assertEqual(self.inspect.call_count, 1)
+
+    def test_timeout_cleans_group_after_parent_exits(self):
+        # The surviving child ignores graceful shutdown. Check the final group signal
+        # as a child can remain a zombie while the OS reaps it.
+        program = """import os, signal, time
+if os.fork() == 0:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(4)
+else:
+    time.sleep(4)
+"""
+        with patch.object(router.os, "killpg", wraps=os.killpg) as kill:
+            result = router.invoke([sys.executable, "-c", program], {}, self.repo, "", {}, .4)
+            self.assertEqual(result, ("timeout", ""))
+            self.assertIn(signal.SIGKILL, [call.args[1] for call in kill.call_args_list])
 
     def test_all_providers_depleted(self):
         self.remaining.update(codex=0, claude=0, agl=0)
