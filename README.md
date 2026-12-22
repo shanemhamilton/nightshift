@@ -56,6 +56,32 @@ New project orchestrators use `gpt-6.3-astra` on Codex and request `claude-opus-
 
 These are instructions for a subscription-backed agent. The host controls which models can run. NightShift asks the crew to record substitutions, avoid paid fallback and keep raw logs out of handoffs.
 
+### What happens when a subscription runs low?
+
+The headless router checks installed, signed-in tools before starting a packet of work. Run a read-only check from the skill directory.
+
+```bash
+python3 scripts/quota_router.py status --role coordinator
+python3 scripts/quota_router.py status --role routine
+```
+
+The default order is Codex, Claude Code, then Antigravity (`agl` or `agy`). Only include providers approved for that project's data. Disable paid overflow in your account settings first. The helper removes API-key environment variables and never buys credits. It cannot change or guarantee account billing settings.
+
+- Codex checks its ChatGPT allowance. Antigravity checks its model list and separate Gemini and third-party limits. Claude verifies its subscription, then reports usage windows during headless runs. An unknown balance means the CLI hasn't supplied a percentage.
+- With 15% or less remaining in a measured window, the router prefers another host. At 5% or less it skips that route. Claude reports near-exhaustion through its response stream. A known exhaustion reset pauses the affected route. When a provider rejects a start without a reset time, the router waits 15 minutes before probing that route again.
+- Coordination and review stay on Astra or Opus High. Substantive workers use Sol or Sonnet. Antigravity can run Gemini Neon for routine work when the local CLI lists it. The router does not enable permission bypasses.
+
+For headless runs, pass a self-contained, trusted task on standard input. Include scope, checks and stop conditions. This example allows only two providers.
+
+```bash
+printf '%s\n' 'Read-only. Summarize the current Git status. No edits or delegation.' | \
+  python3 scripts/quota_router.py run --role routine --providers codex,claude --repo . --seconds 120
+```
+
+Use `--role worker`, `review` or `coordinator` for other roles. An external scheduler can pass the approved P11 prompt to `run --role coordinator` instead of launching a single CLI. Keep the same job directory, lock and deadline. A native scheduler tied to one host can route delegated work only while its coordinator runs. Avoid scheduling both paths for one project.
+
+A quota refusal before work starts can move the packet to another host. A timeout, possible tool action, failed check or review finding stops automatic replay. Reconcile existing work before resuming. Exit 75 means no eligible route remains. A successful CLI exit still needs independent verification.
+
 ### How much detail should I log?
 
 “CSV export drops the last row” gives the crew a starting point. It can trace a half-finished PR, compare it with the default branch and try a two-row export. If the second row disappears, the crew has a regression test to guide the fix. If the fix already landed, it checks the original ticket’s acceptance criteria before closing it.
@@ -167,7 +193,7 @@ To **submit an email now**, run `python3 scripts/approval_digest.py --morning --
 Pulling the latest source leaves copied skills and existing scheduled prompts unchanged. If you installed with `--link`, the linked skill follows your checkout.
 
 1. Inventory jobs with `python3 scripts/discover_agents.py`. Audit Codex prompts with `python3 scripts/optimize_codex_automations.py`. Both commands are read-only by default.
-2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions, including compact planning and model routing in template version 6.
+2. Compare existing schedules, scopes, model choices, working directories and custom instructions before replacing anything. Refresh copied skills with the installer. The optimizer’s `--apply` updates the managed protocol with backups. It preserves the task body, so use the suite workflow to get the latest orchestrator instructions, including compact planning and quota routing in template version 7.
 3. **Protocol 7 includes execution mode in approval fingerprints.** Review and reapprove existing manifests before reinstalling. To track a live Codex job without rewriting its prompt, see [lifecycle adoption](reference/lifecycle.md).
 4. Verify the installed jobs and scheduler. A [disposable walkthrough](reference/scheduler-runtime-walkthrough.md) covers approval checks, overlapping runs and the ledger on macOS.
 

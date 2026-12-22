@@ -160,6 +160,9 @@ def main() -> int:
               "integration work directly to gpt-6.2-sol or claude-sonnet-5-5" in prompt
               and "tests and docs to gpt-6-luna or claude-haiku-5-5" in prompt
               and "at medium for coordination" not in prompt)
+        check("P11 routes limited work and guards interrupted handoffs",
+              all(token in prompt for token in ("quota_router.py status", "quota_router.py run",
+                  "reconcile locks", "Never replay a side effect", "paid overflow disabled")))
         routed = dict(orch_job, model="gpt-6-sol", reasoning_effort="medium")
         custom = LC.tomllib.loads(LC.MAT.emit_codex_toml(routed, prompt, str(ws), "gpt-6-luna"))
         check("explicit model and job effort override defaults",

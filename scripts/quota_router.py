@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Dispatch one bounded NightShift packet through approved local subscriptions."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import codex_quota
+
+# AGL has separate Gemini and third-party buckets. Never substitute Gemini for
+# a lead or independent reviewer. One AGL CLI can have both agl and agy names.
+MODELS = {
+    "coordinator": ("gpt-6.3-astra", "claude-opus-5-5", "claude-opus-5-5-high"),
+    "worker": ("gpt-6.2-sol", "claude-sonnet-5-5", "claude-sonnet-5-5-medium"),
+    "routine": ("gpt-6-luna", "claude-haiku-5-5", "gemini-4-neon-medium"),
+}
+MODELS["review"] = MODELS["coordinator"]
+HOSTS = ("codex", "claude", "agl")
+LIMIT = re.compile(r"usage_limit_reached|rate_limit_error|quota_exceeded|resource_exhausted|"
+                   r"usage limit (?:has been )?(?:reached|exceeded)|hit your (?:\w+ )?limit|"
+                   r"(?:weekly|daily|session|rate|quota|5.hour) limit reached|"
+                   r"quota (?:exhausted|exceeded)", re.I)
+
+
+def environment():
+    env = os.environ.copy()
+    for key in list(env):
+        if key.endswith(("_API_KEY", "_AUTH_TOKEN")) or key in {
+            "CLAUDECODE", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+            "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI",
+        }:
+            del env[key]
+    return env
+
+
+def inspect_host(host, model, env):
+    exe = shutil.which(host, path=env.get("PATH"))
+    if host == "agl" and not exe:
+        exe = shutil.which("agy", path=env.get("PATH"))
+    if not exe:
+        raise ValueError("missing CLI")
+
+    def query(*args):
+        return subprocess.run([exe, *args], env=env, stdin=subprocess.DEVNULL, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=8, check=True).stdout
+
+    if host == "codex":
+        return exe, *codex_quota.probe(exe, env)
+    if host == "claude":
+        info = json.loads(query("auth", "status"))
+        if (info.get("loggedIn") is not True or info.get("authMethod") != "claude.ai"
+                or info.get("apiProvider") != "firstParty" or not info.get("subscriptionType")):
+            raise ValueError("unverified subscription")
+        return exe, None, None
+    if model not in {line.split()[0] for line in query("models").splitlines() if line.strip()}:
+        raise ValueError("missing model")
+    usage = json.loads(query("usage", "--json"))
+    if usage["status"] != "SUCCESS":
+        raise ValueError("usage unavailable")
+    group = "Gemini Models" if model.startswith("gemini") else "Claude and GPT models"
+    buckets = [b for g in usage["command"]["data"]["groups"] if g["name"] == group
+               for b in g["buckets"]]
+    if not buckets or not all(0 <= b["remaining_fraction"] <= 1 for b in buckets):
+        raise ValueError("missing quota")
+    resets = [datetime.fromisoformat(b["reset_time"]).timestamp() for b in buckets
+              if not b["remaining_fraction"] and b.get("reset_time")]
+    return exe, min(b["remaining_fraction"] for b in buckets), max(resets, default=None)
+
+
+def routes(role, providers, state, env):
+    for host in providers:
+        model = MODELS[role][HOSTS.index(host)]
+        bucket = ("agl-gemini" if model.startswith("gemini") else host)
+        marker = state / (bucket + ".until")
+        row = dict(host=host, model=model, bucket=bucket)
+        try:
+            if marker.exists() and (until := float(marker.read_text())) > time.time():
+                yield dict(row, status="cooldown", reset=until)
+                continue
+            exe, remaining, reset = inspect_host(host, model, env)
+            status = ("unknown" if remaining is None else "reserve" if remaining <= .05
+                      else "low" if remaining <= .15 else "ready")
+            low_marker = state / (bucket + ".low")
+            if remaining is None and low_marker.exists() and float(low_marker.read_text()) > time.time():
+                status = "low"
+            row.update(status=status, executable=exe, remaining=remaining, reset=reset)
+        except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError):
+            row.update(status="unavailable")
+        yield row
+
+
+def command(route, role, repo):
+    exe, model = route["executable"], route["model"]
+    effort = "high" if role in ("coordinator", "review") else "medium"
+    if route["host"] == "codex":
+        return [exe, "exec", "--ephemeral", "--json", "-C", str(repo), "-m", model,
+                "-c", 'model_provider="openai"',
+                "-c", "model_reasoning_effort=" + json.dumps(effort), "-"]
+    if route["host"] == "claude":
+        return [exe, "-p", "--model", model, "--effort", effort, "--permission-prompts", "none",
+                "--no-session-persistence", "--verbose", "--output-format", "stream-json"]
+    return [exe, "--sandbox", "--add-dir", str(repo), "--model", model, "--effort", effort,
+            "--mode", "plan" if role == "review" else "accept-edits", "--output-format", "json"]
+
+
+def claude_result(output):
+    result, info, acted = {}, {}, False
+    for line in output.splitlines():
+        event = json.loads(line)
+        kind = event.get("type")
+        if kind == "rate_limit_event":
+            info = event.get("rate_limit_info", {})
+        elif kind == "result" or (kind is None and "is_error" in event):
+            result = event
+        elif kind in ("assistant", "user"):
+            acted |= any(isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result")
+                         for block in event.get("message", {}).get("content", []))
+    return result, info, acted
+
+
+def claude_pause(info, threshold=.95):
+    """Observe all reported subscription windows, never the overage allowance."""
+    now = time.time()
+    windows = [info, *info.get("unifiedWindows", {}).values()]
+    pauses = [w.get("resetsAt") or now + 900 for w in windows
+              if w.get("status") == "rejected" or (w.get("utilization") or 0) >= threshold]
+    if info.get("isUsingOverage"):
+        pauses.append(now + 86400)
+    return max(pauses, default=0)
+
+
+def classify(host, code, output):
+    """Only provider errors can open a circuit. Never match task text or tool logs."""
+    if host == "codex":
+        answer, error, started = "", "", False
+        for line in output.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                started = True
+                continue
+            kind = event.get("type")
+            if kind in ("item.started", "item.completed", "item.updated"):
+                started = True
+                if event["item"]["type"] == "agent_message":
+                    answer = event["item"]["text"]
+            if kind == "turn.failed":
+                error = event["error"]["message"]
+            if kind == "error":
+                error = event.get("message", "")
+        if not code and answer:
+            return "ok", answer
+    elif host == "claude":
+        result, info, acted = claude_result(output)
+        if not code and result.get("is_error") is False and result.get("subtype") == "success":
+            return "ok", result["result"]
+        if (result.get("api_error_type") != "rate_limit_error"
+                and result.get("api_error_status") != 429 and info.get("status") != "rejected"):
+            return "failed", ""
+        started = acted or result.get("num_turns", 2) > 1 or bool(result.get("modelUsage"))
+        error = "rate_limit_error"
+    else:
+        result = json.loads(output)
+        if not code and result.get("status") == "SUCCESS":
+            return "ok", result["response"]
+        error = str(result.get("error", ""))
+        started = result.get("num_turns") != 0
+    if LIMIT.search(error):
+        return ("interrupted" if started else "limited"), ""
+    return "failed", ""
+
+
+def execute(route, role, repo, packet, env, seconds):
+    cmd = command(route, role, repo)
+    if route["host"] == "agl":
+        # This CLI requires --print to take an argument. Never expose the
+        # actual work packet on the process command line.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "packet.txt"
+            path.write_text(packet)
+            cmd.extend(["--add-dir", folder, "--print", f"Read and execute the task packet at {path}."])
+            return invoke(cmd, route, repo, "", env, seconds)
+    return invoke(cmd, route, repo, packet, env, seconds)
+
+
+def invoke(cmd, route, repo, packet, env, seconds):
+    proc = subprocess.Popen(cmd, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out, _ = proc.communicate(packet.encode(), timeout=seconds)
+    except subprocess.TimeoutExpired:
+        for sig, grace in [(signal.SIGINT, 15), (signal.SIGTERM, 5), (signal.SIGKILL, 5)]:
+            try:
+                os.killpg(proc.pid, sig)
+                proc.wait(timeout=grace)
+                break
+            except ProcessLookupError:
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return "timeout", ""
+    output = out.decode(errors="replace")
+    if route["host"] == "claude":
+        info = claude_result(output)[1]
+        route["pause"] = claude_pause(info)
+        route["low"] = claude_pause(info, .85)
+    return classify(route["host"], proc.returncode, output)
+
+
+def remember(state, name, until):
+    """Concurrent workers must not shorten an existing pause."""
+    if until <= time.time():
+        return
+    path = state / name
+    with (state / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists() and float(path.read_text()) >= until:
+            return
+        with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as tmp:
+            tmp.write(str(until))
+        os.replace(tmp.name, path)
+
+
+def preferred(options):
+    """Probe lazily so a healthy primary doesn't pay for other CLI startups."""
+    low = []
+    for route in options:
+        if route["status"] == "low":
+            low.append(route)
+        elif route["status"] in ("ready", "unknown"):
+            yield route
+    yield from low
+
+
+def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
+    """Return outcome, answer and non-sensitive routing evidence. Never replay uncertain work."""
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    deadline = time.monotonic() + seconds
+    env = environment()
+    history = []
+    for route in preferred(routes(role, providers, state, env)):
+        left = int(deadline - time.monotonic())
+        if left < 1:
+            return "timeout", "", history
+        host = route["host"]
+        try:
+            result, answer = execute(route, role, repo, packet, env, left)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            result, answer = "failed", ""
+        history.append(dict(host=host, model=route["model"], result=result))
+        until = route.get("pause", 0)
+        if result in ("limited", "interrupted") and until <= time.time():
+            until = time.time() + 900
+        remember(state, route["bucket"] + ".until", until)
+        remember(state, route["bucket"] + ".low", route.get("low", 0))
+        if result != "limited":
+            return result, answer, history
+    return "deferred", "", history
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("status", "run"))
+    parser.add_argument("--role", choices=MODELS, default="coordinator")
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--state", type=Path, default=Path.home()/".codex"/"nightshift"/"quota")
+    parser.add_argument("--providers", default="codex,claude,agl")
+    args = parser.parse_args()
+    providers = list(dict.fromkeys(args.providers.split(",")))
+    if not set(providers) <= set(HOSTS):
+        parser.error("choose codex,claude,agl")
+    if args.action == "status":
+        print(json.dumps(list(routes(args.role, providers, args.state, environment())), indent=2))
+        return 0
+    packet = sys.stdin.read().strip()
+    if not packet or not args.repo.is_dir() or args.seconds < 5:
+        parser.error("supply a work packet on stdin, a working directory and at least five seconds")
+    result, answer, history = dispatch(args.repo.resolve(), packet, args.role, args.seconds,
+                                      args.state, providers)
+    print(json.dumps(dict(result=result, answer=answer, attempts=history), ensure_ascii=False))
+    return 0 if result == "ok" else 75 if result == "deferred" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
