@@ -275,6 +275,51 @@ else:
         self.assertEqual(self.dispatch(), ("deferred", "", []))
         self.execute.assert_not_called()
 
+    def test_focused_mode_keeps_thirty_percent_in_measurable_windows(self):
+        self.remaining.update(codex=.30, claude=.29, agl=.31)
+        with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}):
+            outcome, answer, attempts = self.dispatch(providers=("codex", "claude", "agl"))
+        self.assertEqual((outcome, answer), ("ok", "result"))
+        self.assertEqual([attempt["host"] for attempt in attempts], ["agl"])
+        self.assertEqual(self.execute.call_args.args[0]["host"], "agl")
+
+    def test_focused_mode_prefers_measurable_routes_over_unknown_telemetry(self):
+        self.remaining.update(codex=.30, claude=None, agl=.31)
+        with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}):
+            outcome, answer, attempts = self.dispatch()
+        self.assertEqual((outcome, answer), ("ok", "result"))
+        self.assertEqual([attempt["host"] for attempt in attempts], ["agl"])
+        self.assertFalse(list(self.state.glob("claude.unknown-*.count")))
+
+    def test_focused_unknown_cap_applies_even_after_low_marker_demotes_route(self):
+        self.remaining["claude"] = None
+        self.state.mkdir()
+        noon = router.datetime.fromtimestamp(1_800_000_000).replace(
+            hour=12, minute=0, second=0, microsecond=0).timestamp()
+        with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}), \
+             patch.object(router.time, "time", return_value=noon):
+            router.remember(self.state, "claude.low", noon + 3600)
+            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+            self.assertEqual(self.dispatch(providers=("claude",))[0], "deferred")
+        self.execute.assert_not_called()
+
+    def test_unknown_telemetry_has_two_persistent_claims_per_local_night(self):
+        # Epoch chosen at local noon; checking relative times avoids timezone assumptions.
+        noon = router.datetime.fromtimestamp(1_800_000_000).replace(
+            hour=12, minute=0, second=0, microsecond=0).timestamp()
+        with patch.object(router.time, "time", return_value=noon):
+            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+            self.assertFalse(router.claim_unknown_start(self.state, "claude"))
+        with patch.object(router.time, "time", return_value=noon + 86400):
+            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+
+    def test_environment_preserves_focused_mode_for_nested_router_calls(self):
+        with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}, clear=True):
+            env = router.environment()
+        self.assertEqual(env.get("NIGHTSHIFT_FOCUSED"), "1")
+
 
 if __name__ == "__main__":
     unittest.main()

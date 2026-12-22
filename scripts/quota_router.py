@@ -31,6 +31,13 @@ LIMIT = re.compile(r"usage_limit_reached|rate_limit_error|quota_exceeded|resourc
                    r"usage limit (?:has been )?(?:reached|exceeded)|hit your (?:\w+ )?limit|"
                    r"(?:weekly|daily|session|rate|quota|5.hour) limit reached|"
                    r"quota (?:exhausted|exceeded)", re.I)
+FOCUSED_RESERVE = 0.30
+FOCUSED_UNKNOWN_STARTS = 2
+
+
+def focused_enabled(env=None):
+    """Focused dispatch mode is opt-in and inherited by nested router calls."""
+    return (os.environ if env is None else env).get("NIGHTSHIFT_FOCUSED") == "1"
 
 
 def environment():
@@ -83,7 +90,7 @@ def inspect_host(host, model, env, deadline=float("inf")):
     return exe, min(b["remaining_fraction"] for b in buckets), max(resets, default=None)
 
 
-def routes(role, providers, state, env, deadline=float("inf")):
+def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
     for host in providers:
         if time.monotonic() >= deadline:
             return
@@ -96,7 +103,7 @@ def routes(role, providers, state, env, deadline=float("inf")):
                 yield dict(row, status="cooldown", reset=until)
                 continue
             exe, remaining, reset = inspect_host(host, model, env, deadline)
-            status = ("unknown" if remaining is None else "reserve" if remaining <= .05
+            status = ("unknown" if remaining is None else "reserve" if remaining <= reserve
                       else "low" if remaining <= .15 else "ready")
             low_marker = state / (bucket + ".low")
             if remaining is None and low_marker.exists() and float(low_marker.read_text()) > time.time():
@@ -145,6 +152,36 @@ def claude_pause(info, threshold=.95):
     if info.get("isUsingOverage"):
         pauses.append(now + 86400)
     return max(pauses, default=0)
+
+
+def claim_unknown_start(state, host, now=None):
+    """Claim one of two unknown-telemetry starts in the current local night.
+
+    The night runs noon to noon. Claims are durable before provider execution,
+    so concurrent dispatchers cannot exceed the cap and uncertain runs consume it.
+    """
+    now = time.time() if now is None else now
+    local_now = datetime.fromtimestamp(now)
+    night = local_now.date()
+    if local_now.hour < 12:
+        night = night.fromordinal(night.toordinal() - 1)
+    path = state / f"{host}.unknown-{night.isoformat()}.count"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with (state / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                count = int(path.read_text()) if path.exists() else 0
+            except (OSError, ValueError):
+                return False
+            if not 0 <= count < FOCUSED_UNKNOWN_STARTS:
+                return False
+            with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as tmp:
+                tmp.write(str(count + 1))
+            os.replace(tmp.name, path)
+            return True
+    except OSError:
+        return False
 
 
 def classify(host, code, output):
@@ -230,8 +267,9 @@ def invoke(cmd, route, repo, packet, env, seconds):
     output = out.decode(errors="replace")
     if route["host"] == "claude":
         info = claude_result(output)[1]
-        route["pause"] = claude_pause(info)
-        route["low"] = claude_pause(info, .85)
+        threshold = 1 - FOCUSED_RESERVE if focused_enabled(env) else .95
+        route["pause"] = claude_pause(info, threshold)
+        route["low"] = claude_pause(info, max(threshold, .85))
     return classify(route["host"], proc.returncode, output)
 
 
@@ -249,7 +287,7 @@ def remember(state, name, until):
         os.replace(tmp.name, path)
 
 
-def preferred(options, state):
+def preferred(options, state, unknown_last=False):
     """Probe lazily so a healthy primary doesn't pay for other CLI startups."""
     low = []
     for route in options:
@@ -257,6 +295,8 @@ def preferred(options, state):
             reset = route["reset"] or 0
             remember(state, route["bucket"] + ".until", reset if reset > time.time() else time.time() + 900)
         elif route["status"] == "low":
+            low.append(route)
+        elif route["status"] == "unknown" and unknown_last:
             low.append(route)
         elif route["status"] in ("ready", "unknown"):
             yield route
@@ -268,12 +308,17 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     deadline = time.monotonic() + seconds
     env = environment()
+    focused = focused_enabled(env)
+    reserve = FOCUSED_RESERVE if focused else .05
     history = []
-    for route in preferred(routes(role, providers, state, env, deadline), state):
+    for route in preferred(routes(role, providers, state, env, deadline, reserve), state,
+                           unknown_last=focused):
         left = int(deadline - time.monotonic())
         if left < 1:
             return "timeout", "", history
         host = route["host"]
+        if focused and route.get("remaining") is None and not claim_unknown_start(state, host):
+            continue
         # A worker may have exhausted this bucket while a prior route ran.
         marker = state / (route["bucket"] + ".until")
         if marker.exists() and float(marker.read_text()) > time.time():
@@ -306,7 +351,9 @@ def main():
     if not set(providers) <= set(HOSTS):
         parser.error("choose codex,claude,agl")
     if args.action == "status":
-        print(json.dumps(list(routes(args.role, providers, args.state, environment())), indent=2))
+        env = environment()
+        reserve = FOCUSED_RESERVE if focused_enabled(env) else .05
+        print(json.dumps(list(routes(args.role, providers, args.state, env, reserve=reserve)), indent=2))
         return 0
     packet = sys.stdin.read().strip()
     if not packet or not args.repo.is_dir() or args.seconds < 5:

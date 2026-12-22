@@ -103,6 +103,29 @@ def check_noop_closeout(root: Path) -> None:
           result.stderr)
 
 
+def check_focused_policy() -> None:
+    """Keep the focused setup and P11 routing contract explicit in generated text."""
+    skill = (HERE.parent / "SKILL.md").read_text(encoding="utf-8")
+    bodies = _load("pattern_bodies", "pattern_bodies.py").BODIES["P11"]
+    checks = [
+        ("first setup requires explicit repo opt-in", "ask the user which exact projects/repos are opted in" in skill),
+        ("repo allowlist is persisted and validated", "~/.codex/nightshift/scope.json" in skill and "scripts/focused.py check <scope.json>" in skill),
+        ("new repos are excluded by default", "never add newly discovered repos automatically" in skill),
+        ("Bug Sweep is excluded from NightShift jobs and tasks", "Never create, schedule, launch or delegate Bug Sweep" in skill + bodies),
+        ("focused mode and conservative unknown cap are explicit", "NIGHTSHIFT_FOCUSED=1" in bodies and "conservative cap" in bodies),
+        ("focused mode reserves 30% for daytime use", "reserve 30% of each measurable subscription window" in bodies),
+        ("cross-project fair first pass then impact priority is explicit", "fair first pass" in bodies and "highest-impact eligible" in bodies),
+        ("P11 prioritizes ready Beads and Linear work", "ready, unassigned Beads or Linear tickets" in bodies),
+        ("Beads and Linear remain eligible when profiling omits producer lane", "even when profiling omitted a producer lane" in bodies),
+        ("inventory cannot replace eligible work", "Inventory is a routing step, not a completed unit" in bodies),
+        ("temporary blockers are resumed", "Resume temporary blockers when their dependency clears" in bodies),
+        ("exact-SHA review and checks are required", "exact candidate SHA" in bodies and "same SHA" in bodies),
+        ("delivery requires authority and destination verification", "separately authorized repository release rules" in bodies and "verified against the exact merged source and destination" in bodies),
+    ]
+    for name, passed in checks:
+        check(name, passed)
+
+
 def check_wellformed_v4(root: Path) -> None:
     job_dir = root / "wellformed"
     job_dir.mkdir()
@@ -357,6 +380,7 @@ def main() -> int:
 
         check_managed_block_shape(root)
         check_noop_closeout(root)
+        check_focused_policy()
         check_wellformed_v4(root)
         check_missing_end_marker(root)
         check_duplicate_block(root)
