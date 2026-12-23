@@ -140,13 +140,34 @@ def test_forget_cli_and_non_bot_pr(root: Path) -> None:
     assert done.returncode == 0 and not path.exists(), done.stderr
 
 
+def test_explicit_tracker(root: Path) -> None:
+    root = root.resolve()
+    repo = root / "child"
+    (repo / ".beads").mkdir(parents=True)
+    (repo / ".beads/redirect").write_text("/unrelated/.beads")
+    (root / ".beads").mkdir()
+    spec = json.dumps({str(repo): {"root": str(root)}})
+    with patch.dict(os.environ, NIGHTSHIFT_TRACKERS=spec), patch.object(overnight, "call") as cmd, \
+         patch.object(overnight, "resume_path", return_value=root / "absent"), patch.object(overnight, "remember"):
+        cmd.side_effect = [result('[{"id":"A-1","status":"open"}]'), result("ok")]
+        overnight.claim(repo, "A-1", "branch")
+        assert [c.kwargs["cwd"] for c in cmd.call_args_list] == [root, root]
+        (root / ".beads/redirect").write_text("/unexpected/.beads")
+        for path in (root, repo):
+            try:
+                overnight.ready_beads(path)
+            except RuntimeError:
+                continue
+            raise AssertionError("unapproved tracker accepted")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="overnight-test-") as tmp:
         root = Path(tmp)
         for name, test in [("resume restart and forget", test_resume_restart_and_forget),
                            ("offline and duplicate candidates", test_plan_offline_and_candidate_dedupe),
                            ("missing local beads fails closed", test_missing_local_beads_fails_closed),
-                           ("forget CLI", test_forget_cli_and_non_bot_pr)]:
+                           ("pinned tracker", test_explicit_tracker), ("forget CLI", test_forget_cli_and_non_bot_pr)]:
             case = root / name.replace(" ", "-")
             case.mkdir()
             test(case)

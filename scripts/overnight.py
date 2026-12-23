@@ -93,11 +93,33 @@ def resumes(repo: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def tracker_root(repo: Path) -> Path:
+    """A pinned parent tracker can differ from a checkout's legacy redirect."""
+    spec = os.environ.get("NIGHTSHIFT_TRACKERS")
+    if not spec:
+        return repo
+    row = json.loads(spec).get(str(repo.resolve()))
+    if not isinstance(row, dict) or not isinstance(row.get("root"), str):
+        raise RuntimeError("missing approved tracker mapping")
+    root = Path(row["root"])
+    if root.resolve() != root or root not in (repo.resolve(), *repo.resolve().parents):
+        raise RuntimeError("tracker must be the approved workspace or its parent")
+    db = root / ".beads"
+    redirect = db / "redirect"
+    if db.is_symlink() or redirect.is_symlink() or not db.is_dir():
+        raise RuntimeError("tracker directory unavailable or replaced")
+    target = redirect.read_text().strip() if redirect.exists() else None
+    if target != row.get("redirect"):
+        raise RuntimeError("tracker redirect changed")
+    return root
+
+
 def ready_beads(repo: Path) -> list[dict]:
-    if not (repo / ".beads").is_dir():
+    tracker = tracker_root(repo)
+    if not (tracker / ".beads").is_dir():
         raise RuntimeError("local .beads directory missing; skipped bd to avoid global database")
     result = call(["bd", "--readonly", "--json", "ready", "--sort", "hybrid",
-                   "--unassigned", "-n", "1000"], cwd=repo, env=safe_env())
+                   "--unassigned", "-n", "1000"], cwd=tracker, env=safe_env())
     if result.returncode:
         raise RuntimeError(f"bd ready unavailable (exit {result.returncode})")
     data = json.loads(result.stdout)
@@ -117,7 +139,7 @@ def claim(repo: Path, bead_id: str, ref: str) -> dict:
         raise ValueError("ticket is no longer ready and unassigned")
     # Checkpoint first. A lost response can mean bd actually accepted the claim.
     remember(repo, bead_id, ref, "reconcile claim and verify ownership before editing")
-    result = call(["bd", "update", bead_id, "--claim", "--json"], cwd=repo, env=safe_env())
+    result = call(["bd", "update", bead_id, "--claim", "--json"], cwd=tracker_root(repo), env=safe_env())
     if result.returncode:
         raise RuntimeError("claim unconfirmed; reconcile live ownership before retry")
     return remember(repo, bead_id, ref, "verify ownership and resume implementation")

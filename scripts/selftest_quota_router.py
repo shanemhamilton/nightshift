@@ -227,6 +227,41 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual([attempt["host"] for attempt in attempts], ["codex"])
                 self.execute.assert_called_once()
 
+    def test_stream_shared_reserve_blocks_unknown_opus(self):
+        reset = router.time.time() + 8000
+        info = {"unifiedWindows": {"seven_day": {"utilization": .75, "resetsAt": reset}}}
+        stream = event_stream({"type":"rate_limit_event", "rate_limit_info":info},
+                              {"type":"rate_limit_event", "rate_limit_info":{"status":"allowed"}},
+                              {"type":"result", "subtype":"success", "is_error":False, "result":"ok"})
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"), patch.object(router.subprocess, "Popen") as proc:
+            proc.return_value.returncode = 0
+            proc.return_value.communicate.return_value = (stream.encode(), None)
+            self.execute.side_effect = lambda route, role, repo, packet, env, left: router.invoke(
+                [], route, repo, packet, env, left)
+            self.assertEqual(self.dispatch("worker", providers=("claude",))[0], "ok")
+            self.remaining["claude"] = None
+            self.assertEqual(self.dispatch("coordinator", providers=("claude",))[0], "deferred")
+            self.assertEqual(float((self.state / "claude.until").read_text()), reset)
+            self.execute.assert_called_once()
+
+    def test_stream_model_specific_reserve(self):
+        info = {"unifiedWindows":{"seven_day_sonnet":{"utilization":.8, "resetsAt":9000}}}
+        self.assertEqual(router.claude_pause(router.claude_scope(info, "claude-opus-5-5"), .7), 0)
+        self.assertEqual(router.claude_pause(router.claude_scope(info, "claude-sonnet-5-5"), .7), 9000)
+
+    def test_sonnet_limit_is_not_an_opus_limit(self):
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
+            reset = router.time.time() + 3600
+            self.inspect.side_effect = [
+                ("claude", .29, reset, {"week (sonnet)": {"remaining": .29, "reset": reset}}),
+                ("claude", .97, reset, {"week": {"remaining": .97, "reset": reset}}),
+                ("claude", .25, reset, {"week": {"remaining": .25, "reset": reset}})]
+            self.assertEqual(self.dispatch("worker", providers=("claude",))[0], "deferred")
+            self.assertEqual(self.dispatch("coordinator", providers=("claude",))[0], "ok")
+            self.assertEqual(self.dispatch("routine", providers=("claude",))[0], "deferred")
+            self.assertEqual(self.dispatch("review", providers=("claude",))[0], "deferred")
+            self.assertEqual(self.inspect.call_count, 3)
+
     def test_prior_claude_warning_demotes_until_reset(self):
         self.remaining["claude"] = None
         self.state.mkdir()
@@ -315,16 +350,43 @@ else:
             self.assertEqual(self.dispatch(providers=("claude",))[0], "deferred")
         self.execute.assert_not_called()
 
-    def test_unknown_telemetry_has_two_persistent_claims_per_local_night(self):
-        # Epoch chosen at local noon; checking relative times avoids timezone assumptions.
-        noon = router.datetime.fromtimestamp(1_800_000_000).replace(
-            hour=12, minute=0, second=0, microsecond=0).timestamp()
-        with patch.object(router.time, "time", return_value=noon):
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
-            self.assertFalse(router.claim_unknown_start(self.state, "claude"))
-        with patch.object(router.time, "time", return_value=noon + 86400):
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+    def test_unknown_time_limits_only_unmeasured_work(self):
+        self.remaining["claude"] = None
+        with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}), patch.object(router.time, "time", return_value=1000):
+            for expected in ("ok", "deferred"):
+                audit = []
+                outcome, _, _ = router.dispatch(self.repo, "packet", "worker", 2700, self.state,
+                                                ("claude",), audit=audit)
+                self.assertEqual(outcome, expected)
+            self.assertEqual(self.execute.call_args.args[-1], 600)
+            self.assertEqual(audit[-1]["reason"], "unmeasured time budget")
+            self.remaining["claude"] = .85
+            for _ in range(7):
+                self.assertEqual(self.dispatch(providers=("claude",))[0], "ok")
+            self.remaining["claude"] = None
+            with patch.object(router.time, "time", return_value=4601):
+                self.assertEqual(self.dispatch(providers=("claude",))[0], "ok")
+
+    def test_seven_jobs_when_only_claude_is_measurable_and_eligible(self):
+        def inspect(host, model, env, deadline):
+            if host == "agl":
+                raise ValueError("agl authenticated email does not match configured pin")
+            if host == "codex":
+                return "codex", .24, router.time.time() + 86400
+            return "claude", .97, None, {"week": {"remaining": .97}}
+
+        self.inspect.side_effect = inspect
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
+            for index in range(7):
+                audit = []
+                outcome, _, attempts = router.dispatch(self.repo, "packet", "coordinator", 2700,
+                                                        self.state, ("codex", "agl", "claude"), audit=audit)
+                self.assertEqual(outcome, "ok")
+                self.assertEqual(attempts[0]["host"], "claude")
+                self.assertEqual([row["status"] for row in audit],
+                                 ["cooldown" if index else "reserve", "unavailable", "ready"])
+                self.assertIn("pin", audit[1]["reason"])
+                self.assertEqual(audit[2]["windows"]["week"]["remaining"], .97)
 
     def test_environment_preserves_focused_mode_for_nested_router_calls(self):
         with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}, clear=True):

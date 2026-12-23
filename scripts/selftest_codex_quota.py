@@ -93,6 +93,14 @@ class QuotaProbeTest(unittest.TestCase):
         quota["rateLimits"]["primary"]["resetsAt"] = None
         self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (0.0, None))
 
+    def test_focused_reserve_returns_reset_and_checks_identity(self):
+        quota = {"rateLimits": {"primary": window(70, 10080, 9000)}}
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
+            self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (.3, 9000))
+            with patch.dict(os.environ, NIGHTSHIFT_EXPECT_CODEX_EMAIL="pin@example.org"):
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    self.probe(quota, {"type": "chatgpt"})
+
     def test_included_usage_denial(self):
         quota = {
             "ordinaryUsageAllowed": False,
@@ -117,6 +125,16 @@ class QuotaProbeTest(unittest.TestCase):
         for account in (None, {"type": "apiKey"}, {"type": "gcp"}):
             with self.subTest(account=account), self.assertRaisesRegex(ValueError, "ChatGPT"):
                 self.probe(account=account)
+
+    def test_pin_checked_before_quota_write(self):
+        with patch.object(codex_quota.subprocess, "Popen") as proc, patch.object(codex_quota, "_responses") as responses:
+            child = proc.return_value.__enter__.return_value
+            child.stdin.write.side_effect = [1, 1, 1, BrokenPipeError()]
+            responses.return_value = iter([dict(id=1, result={}),
+                dict(id=2, result={"account":{"type":"chatgpt", "email":"different@example.org"}})])
+            with self.assertRaisesRegex(ValueError, "pin"):
+                codex_quota.probe("mock", {"NIGHTSHIFT_EXPECT_CODEX_EMAIL":"expected@example.org"})
+            self.assertEqual(child.stdin.write.call_count, 3)
 
     def test_partial_response_does_not_hang(self):
         started = time.monotonic()

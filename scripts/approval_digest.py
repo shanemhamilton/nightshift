@@ -517,6 +517,12 @@ def deliver_external(channel: str, digest: str) -> str:
             f"this build; deliver {len(digest)} chars yourself or wire the adapter.")
 
 
+def ledger_paths(directory: Path):
+    """Only run_ledger timestamps are ledger entries. Exclude proof attachments."""
+    return (p for p in directory.glob("*.json")
+            if re.fullmatch(r"\d{8}T\d{6}Z(?:-\d+)?\.json", p.name) and not p.is_symlink())
+
+
 def _published_runs(root: Path):
     for job in root.iterdir():
         if job.name.startswith(".") or job.name in FR.RESERVED_JOB_DIR_NAMES or not job.is_dir():
@@ -524,7 +530,7 @@ def _published_runs(root: Path):
         # A writer that started before the report cutoff must publish its entry
         # before we snapshot this job. Later writers belong to tomorrow's report.
         with FR.state_schema.ledger_lock(job, writing=False):
-            paths = list((job / "runs").glob("*.json"))
+            paths = list(ledger_paths(job / "runs"))
         yield from paths
 
 
