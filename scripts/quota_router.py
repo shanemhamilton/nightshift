@@ -107,6 +107,12 @@ def inspect_host(host, model, env, deadline=float("inf")):
     return exe, min(b["remaining_fraction"] for b in buckets), max(resets, default=None)
 
 
+def cooldown(state, host, bucket):
+    buckets = {bucket, host} if host == "claude" else {bucket}
+    paths = (state / (name + ".until") for name in buckets)
+    return max((float(p.read_text()) for p in paths if p.exists()), default=0)
+
+
 def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
     for host in providers:
         if time.monotonic() >= deadline:
@@ -115,12 +121,9 @@ def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
         bucket = ("agl-gemini" if model.startswith("gemini") else host)
         if host == "claude" and focused_enabled(env):
             bucket = model
-        marker = state / (bucket + ".until")
         row = dict(host=host, model=model, bucket=bucket)
         try:
-            shared = state / (host + ".until")
-            until = max((float(p.read_text()) for p in {marker, shared} if p.exists()
-                         and (p == marker or host == "claude")), default=0)
+            until = cooldown(state, host, bucket)
             if until > time.time():
                 yield dict(row, status="cooldown", reset=until)
                 continue
@@ -167,19 +170,33 @@ def command(route, role, repo):
             "--mode", "plan" if role == "review" else "accept-edits", "--output-format", "json"]
 
 
-def claude_result(output):
+def claude_result(output, limits=None):
     result, info, acted = {}, {}, False
     for line in output.splitlines():
         event = json.loads(line)
         kind = event.get("type")
         if kind == "rate_limit_event":
             info = event.get("rate_limit_info", {})
+            if limits is not None:
+                limits.append(info)
         elif kind == "result" or (kind is None and "is_error" in event):
             result = event
         elif kind in ("assistant", "user"):
             acted |= any(isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result")
                          for block in event.get("message", {}).get("content", []))
     return result, info, acted
+
+
+def claude_scope(info, model):
+    """Shared warnings follow every model. Named tier warnings stay scoped."""
+    def applies(name):
+        tier = re.search(r"sonnet|opus|haiku|fable", str(name), re.I)
+        return not tier or tier[0].lower() in model.lower()
+
+    result = dict(info) if applies(info.get("rateLimitType")) else {}
+    result["isUsingOverage"] = info.get("isUsingOverage")
+    result["unifiedWindows"] = {k: v for k, v in info.get("unifiedWindows", {}).items() if applies(k)}
+    return result
 
 
 def claude_pause(info, threshold=.95):
@@ -288,10 +305,16 @@ def invoke(cmd, route, repo, packet, env, seconds):
         return "timeout", ""
     output = out.decode(errors="replace")
     if route["host"] == "claude":
-        info = claude_result(output)[1]
+        limits = []
+        claude_result(output, limits)
         threshold = 1 - FOCUSED_RESERVE if focused_enabled(env) else .95
-        route["pause"] = claude_pause(info, threshold)
-        route["low"] = claude_pause(info, .85)
+        route["pause"] = route["low"] = route["shared_pause"] = 0
+        for info in limits:
+            shared = claude_scope(info, "")
+            relevant = claude_scope(info, route.get("model", ""))
+            route["shared_pause"] = max(route["shared_pause"], claude_pause(shared, threshold))
+            route["pause"] = max(route["pause"], claude_pause(relevant, threshold))
+            route["low"] = max(route["low"], claude_pause(relevant, .85))
     return classify(route["host"], proc.returncode, output)
 
 
@@ -352,8 +375,7 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS, *, audit=None)
             return "timeout", "", history
         host = route["host"]
         # A worker may have exhausted this bucket while a prior route ran.
-        marker = state / (route["bucket"] + ".until")
-        if marker.exists() and float(marker.read_text()) > time.time():
+        if cooldown(state, host, route["bucket"]) > time.time():
             continue
         try:
             assignment = packet
@@ -373,6 +395,8 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS, *, audit=None)
         until = route.get("pause", 0)
         if result in ("limited", "interrupted") and until <= time.time():
             until = time.time() + 900
+        if host == "claude":
+            remember(state, "claude.until", route.get("shared_pause", 0))
         remember(state, route["bucket"] + ".until", until)
         remember(state, route["bucket"] + ".low", route.get("low", 0))
         if result != "limited":

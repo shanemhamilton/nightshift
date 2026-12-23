@@ -227,6 +227,28 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual([attempt["host"] for attempt in attempts], ["codex"])
                 self.execute.assert_called_once()
 
+    def test_stream_shared_reserve_blocks_unknown_opus(self):
+        reset = router.time.time() + 8000
+        info = {"unifiedWindows": {"seven_day": {"utilization": .75, "resetsAt": reset}}}
+        stream = event_stream({"type":"rate_limit_event", "rate_limit_info":info},
+                              {"type":"rate_limit_event", "rate_limit_info":{"status":"allowed"}},
+                              {"type":"result", "subtype":"success", "is_error":False, "result":"ok"})
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"), patch.object(router.subprocess, "Popen") as proc:
+            proc.return_value.returncode = 0
+            proc.return_value.communicate.return_value = (stream.encode(), None)
+            self.execute.side_effect = lambda route, role, repo, packet, env, left: router.invoke(
+                [], route, repo, packet, env, left)
+            self.assertEqual(self.dispatch("worker", providers=("claude",))[0], "ok")
+            self.remaining["claude"] = None
+            self.assertEqual(self.dispatch("coordinator", providers=("claude",))[0], "deferred")
+            self.assertEqual(float((self.state / "claude.until").read_text()), reset)
+            self.execute.assert_called_once()
+
+    def test_stream_model_specific_reserve(self):
+        info = {"unifiedWindows":{"seven_day_sonnet":{"utilization":.8, "resetsAt":9000}}}
+        self.assertEqual(router.claude_pause(router.claude_scope(info, "claude-opus-5-5"), .7), 0)
+        self.assertEqual(router.claude_pause(router.claude_scope(info, "claude-sonnet-5-5"), .7), 9000)
+
     def test_sonnet_limit_is_not_an_opus_limit(self):
         with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
             reset = router.time.time() + 3600
