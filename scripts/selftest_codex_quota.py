@@ -93,6 +93,14 @@ class QuotaProbeTest(unittest.TestCase):
         quota["rateLimits"]["primary"]["resetsAt"] = None
         self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (0.0, None))
 
+    def test_focused_reserve_returns_reset_and_checks_identity(self):
+        quota = {"rateLimits": {"primary": window(70, 10080, 9000)}}
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
+            self.assertEqual(self.probe(quota, {"type": "chatgpt"}), (.3, 9000))
+            with patch.dict(os.environ, NIGHTSHIFT_EXPECT_CODEX_EMAIL="pin@example.org"):
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    self.probe(quota, {"type": "chatgpt"})
+
     def test_included_usage_denial(self):
         quota = {
             "ordinaryUsageAllowed": False,

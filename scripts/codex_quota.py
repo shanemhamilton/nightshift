@@ -8,6 +8,8 @@ import select
 import subprocess
 import time
 
+import provider_identity
+
 _TIMEOUT_SECONDS = 8
 _MAX_LINE_BYTES = 1024 * 1024
 
@@ -34,7 +36,7 @@ def _responses(fd: int, deadline: float):
             return
 
 
-def _allowance(result: dict) -> tuple[float | None, float | None]:
+def _allowance(result: dict, reserve=0) -> tuple[float | None, float | None]:
     by_limit = result.get("rateLimitsByLimitId")
     snapshot = result.get("rateLimits")
     accepted_ids = (None, "codex")
@@ -60,7 +62,7 @@ def _allowance(result: dict) -> tuple[float | None, float | None]:
         if type(used) is not int or used < 0:
             continue
         remaining.append(max(0, 100 - used) / 100)
-        if used >= 100:
+        if used >= 100 - reserve * 100:
             reset = window.get("resetsAt")
             if type(reset) is int and 0 < reset < 2**63:
                 exhausted_resets.append(float(reset))
@@ -112,7 +114,11 @@ def probe(executable: str, env: dict, deadline: float = float("inf")) -> tuple[f
                     verified = isinstance(account, dict) and account.get("type") == "chatgpt"
                 if verified:
                     send("account/rateLimits/read", 3)
-                    return _allowance(result(3) or {})
+                    ok, reason = provider_identity.verify("codex", account, env)
+                    if not ok:
+                        raise ValueError(reason)
+                    reserve = .30 if env.get("NIGHTSHIFT_FOCUSED") == "1" else 0
+                    return _allowance(result(3) or {}, reserve)
             finally:
                 process.kill()
     except OSError:

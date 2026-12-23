@@ -17,6 +17,8 @@ import tempfile
 import time
 
 import codex_quota
+import claude_usage
+import provider_identity
 
 # AGL has separate Gemini and third-party buckets. Never substitute Gemini for
 # a lead or independent reviewer. One AGL CLI can have both agl and agy names.
@@ -32,7 +34,7 @@ LIMIT = re.compile(r"usage_limit_reached|rate_limit_error|quota_exceeded|resourc
                    r"(?:weekly|daily|session|rate|quota|5.hour) limit reached|"
                    r"quota (?:exhausted|exceeded)", re.I)
 FOCUSED_RESERVE = 0.30
-FOCUSED_UNKNOWN_STARTS = 2
+UNKNOWN_SECONDS = 600
 
 
 def focused_enabled(env=None):
@@ -67,6 +69,11 @@ def inspect_host(host, model, env, deadline=float("inf")):
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=timeout, check=True).stdout
 
+    def check_identity(info):
+        ok, reason = provider_identity.verify(host, info, env)
+        if not ok:
+            raise ValueError(reason)
+
     if host == "codex":
         return exe, *codex_quota.probe(exe, env, deadline)
     if host == "claude":
@@ -74,7 +81,17 @@ def inspect_host(host, model, env, deadline=float("inf")):
         if (info.get("loggedIn") is not True or info.get("authMethod") != "claude.ai"
                 or info.get("apiProvider") != "firstParty" or not info.get("subscriptionType")):
             raise ValueError("unverified subscription")
-        return exe, None, None
+        check_identity(info)
+        if not focused_enabled(env):
+            return exe, None, None
+        try:
+            raw = query("-p", "--no-session-persistence", "--tools", "", "--output-format", "json", "/usage")
+            rows = claude_usage.windows(raw, model, time.time())
+        except (ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError):
+            rows = {}
+        return (exe, *claude_usage.allowance(rows, FOCUSED_RESERVE), rows)
+    if env.get("NIGHTSHIFT_EXPECT_AGL_EMAIL"):
+        check_identity(provider_identity.agl_account(query("login", "--status")))
     if model not in {line.split()[0] for line in query("models").splitlines() if line.strip()}:
         raise ValueError("missing model")
     usage = json.loads(query("usage", "--json"))
@@ -86,7 +103,7 @@ def inspect_host(host, model, env, deadline=float("inf")):
     if not buckets or not all(0 <= b["remaining_fraction"] <= 1 for b in buckets):
         raise ValueError("missing quota")
     resets = [datetime.fromisoformat(b["reset_time"]).timestamp() for b in buckets
-              if not b["remaining_fraction"] and b.get("reset_time")]
+              if b["remaining_fraction"] <= (FOCUSED_RESERVE if focused_enabled(env) else 0) and b.get("reset_time")]
     return exe, min(b["remaining_fraction"] for b in buckets), max(resets, default=None)
 
 
@@ -102,15 +119,29 @@ def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
             if marker.exists() and (until := float(marker.read_text())) > time.time():
                 yield dict(row, status="cooldown", reset=until)
                 continue
-            exe, remaining, reset = inspect_host(host, model, env, deadline)
+            exe, remaining, reset, *details = inspect_host(host, model, env, deadline)
+            if details:
+                row["windows"] = details[0]
             status = ("unknown" if remaining is None else "reserve" if remaining <= reserve
                       else "low" if remaining <= .15 else "ready")
+            unknown = state / (host + ".unknown-until")
+            if focused_enabled(env) and remaining is None and unknown.exists():
+                until = float(unknown.read_text())
+                if until > time.time():
+                    row.update(status="cooldown", reason="unmeasured time budget", reset=until)
+                    yield row
+                    continue
             low_marker = state / (bucket + ".low")
             if remaining is None and low_marker.exists() and float(low_marker.read_text()) > time.time():
                 status = "reserve" if focused_enabled(env) else "low"
             row.update(status=status, executable=exe, remaining=remaining, reset=reset)
-        except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError):
-            row.update(status="unavailable")
+        except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError) as exc:
+            reason = type(exc).__name__
+            if type(exc) is ValueError and str(exc).startswith((
+                    "missing ", "unverified ", "AGL login status", "quota unavailable",
+                    "usage unavailable", "Codex CLI", f"{host} authenticated", f"{host} account")):
+                reason = str(exc)
+            row.update(status="unavailable", reason=reason)
         yield row
 
 
@@ -154,34 +185,17 @@ def claude_pause(info, threshold=.95):
     return max(pauses, default=0)
 
 
-def claim_unknown_start(state, host, now=None):
-    """Claim one of two unknown-telemetry starts in the current local night.
-
-    The night runs noon to noon. Claims are durable before provider execution,
-    so concurrent dispatchers cannot exceed the cap and uncertain runs consume it.
-    """
-    now = time.time() if now is None else now
-    local_now = datetime.fromtimestamp(now)
-    night = local_now.date()
-    if local_now.hour < 12:
-        night = night.fromordinal(night.toordinal() - 1)
-    path = state / f"{host}.unknown-{night.isoformat()}.count"
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        with (state / ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                count = int(path.read_text()) if path.exists() else 0
-            except (OSError, ValueError):
-                return False
-            if not 0 <= count < FOCUSED_UNKNOWN_STARTS:
-                return False
-            with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as tmp:
-                tmp.write(str(count + 1))
-            os.replace(tmp.name, path)
-            return True
-    except OSError:
-        return False
+def claim_unknown_time(state, host, now):
+    """Only unmeasured fallback gets a single ten-minute slot per rolling hour."""
+    path = state / (host + ".unknown-until")
+    with (state / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists() and float(path.read_text()) > now:
+            return False
+        with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as tmp:
+            tmp.write(str(now + 3600))
+        os.replace(tmp.name, path)
+        return True
 
 
 def classify(host, code, output):
@@ -303,7 +317,7 @@ def preferred(options, state, unknown_last=False):
     yield from low
 
 
-def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
+def dispatch(repo, packet, role, seconds, state, providers=HOSTS, *, audit=None):
     """Return outcome, answer and non-sensitive routing evidence. Never replay uncertain work."""
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     deadline = time.monotonic() + seconds
@@ -311,20 +325,34 @@ def dispatch(repo, packet, role, seconds, state, providers=HOSTS):
     focused = focused_enabled(env)
     reserve = FOCUSED_RESERVE if focused else .05
     history = []
-    for route in preferred(routes(role, providers, state, env, deadline, reserve), state,
-                           unknown_last=focused):
+
+    def observed():
+        for row in routes(role, providers, state, env, deadline, reserve):
+            if audit is not None:
+                audit.append({k: v for k, v in row.items() if k != "executable"})
+            yield row
+
+    for route in preferred(observed(), state, unknown_last=focused):
         left = int(deadline - time.monotonic())
         if left < 1:
             return "timeout", "", history
         host = route["host"]
-        if focused and route.get("remaining") is None and not claim_unknown_start(state, host):
-            continue
         # A worker may have exhausted this bucket while a prior route ran.
         marker = state / (route["bucket"] + ".until")
         if marker.exists() and float(marker.read_text()) > time.time():
             continue
         try:
-            result, answer = execute(route, role, repo, packet, env, left)
+            assignment = packet
+            if focused and route.get("remaining") is None:
+                if not claim_unknown_time(state, host, time.time()):
+                    if audit is not None:
+                        audit.append(dict(host=host, status="cooldown", reason="unmeasured time budget"))
+                    continue
+                left = min(UNKNOWN_SECONDS, left)
+                assignment += (f"\nUsage unavailable. Shortened hard timeout {left}s from dispatch. "
+                               "Checkpoint and release locks at least 90 seconds earlier. "
+                               "This shorter deadline overrides any longer assignment.")
+            result, answer = execute(route, role, repo, assignment, env, left)
         except (ValueError, KeyError, TypeError, AttributeError, OSError):
             result, answer = "failed", ""
         history.append(dict(host=host, model=route["model"], result=result))

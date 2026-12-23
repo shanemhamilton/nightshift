@@ -315,16 +315,43 @@ else:
             self.assertEqual(self.dispatch(providers=("claude",))[0], "deferred")
         self.execute.assert_not_called()
 
-    def test_unknown_telemetry_has_two_persistent_claims_per_local_night(self):
-        # Epoch chosen at local noon; checking relative times avoids timezone assumptions.
-        noon = router.datetime.fromtimestamp(1_800_000_000).replace(
-            hour=12, minute=0, second=0, microsecond=0).timestamp()
-        with patch.object(router.time, "time", return_value=noon):
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
-            self.assertFalse(router.claim_unknown_start(self.state, "claude"))
-        with patch.object(router.time, "time", return_value=noon + 86400):
-            self.assertTrue(router.claim_unknown_start(self.state, "claude"))
+    def test_unknown_time_limits_only_unmeasured_work(self):
+        self.remaining["claude"] = None
+        with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}), patch.object(router.time, "time", return_value=1000):
+            for expected in ("ok", "deferred"):
+                audit = []
+                outcome, _, _ = router.dispatch(self.repo, "packet", "worker", 2700, self.state,
+                                                ("claude",), audit=audit)
+                self.assertEqual(outcome, expected)
+            self.assertEqual(self.execute.call_args.args[-1], 600)
+            self.assertEqual(audit[-1]["reason"], "unmeasured time budget")
+            self.remaining["claude"] = .85
+            for _ in range(7):
+                self.assertEqual(self.dispatch(providers=("claude",))[0], "ok")
+            self.remaining["claude"] = None
+            with patch.object(router.time, "time", return_value=4601):
+                self.assertEqual(self.dispatch(providers=("claude",))[0], "ok")
+
+    def test_seven_jobs_when_only_claude_is_measurable_and_eligible(self):
+        def inspect(host, model, env, deadline):
+            if host == "agl":
+                raise ValueError("agl authenticated email does not match configured pin")
+            if host == "codex":
+                return "codex", .24, router.time.time() + 86400
+            return "claude", .97, None, {"week": {"remaining": .97}}
+
+        self.inspect.side_effect = inspect
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
+            for index in range(7):
+                audit = []
+                outcome, _, attempts = router.dispatch(self.repo, "packet", "coordinator", 2700,
+                                                        self.state, ("codex", "agl", "claude"), audit=audit)
+                self.assertEqual(outcome, "ok")
+                self.assertEqual(attempts[0]["host"], "claude")
+                self.assertEqual([row["status"] for row in audit],
+                                 ["cooldown" if index else "reserve", "unavailable", "ready"])
+                self.assertIn("pin", audit[1]["reason"])
+                self.assertEqual(audit[2]["windows"]["week"]["remaining"], .97)
 
     def test_environment_preserves_focused_mode_for_nested_router_calls(self):
         with patch.dict(os.environ, {"NIGHTSHIFT_FOCUSED": "1"}, clear=True):
