@@ -22,8 +22,9 @@ Use next urgent, ticket, unfinished, maintenance in that order, impact 0..5
 (5 highest within a class). For temporary capacity or dependency waits only,
 use retry with the same fields, specify priority (urgent, ticket, unfinished
 or maintenance) and checkpoint the exact check to resume safely.
-For verified advances only, add receipt with a unique SHA, check or delivery
-reference. Inventory, starts, retries and unchanged status are not progress.
+For a new closed, merged or delivered item only, copy its unique evidence
+field exactly as receipt from this attempt’s successful ledger. Omit receipt
+for pending-only work. Use human for pending approvals and retry for waits. Inventory, starts, retries and unchanged status are not progress.
 Use done only when no eligible work remains. Include all example fields plus
 disposition (drained or human) and queue, an object with blockers, tickets,
 unfinished and maintenance, each containing the specific live check and result.

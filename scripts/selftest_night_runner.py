@@ -207,6 +207,33 @@ prompt="Gate mode: active"
         self.assertNotIn("progress_at", progress[self.paths[1]])
         self.assertEqual(runner.read(self.root / "coverage.json")["three"]["ledgers"], [])
 
+    def test_pending_cannot_drain_queue_or_supply_false_progress(self):
+        def finish(repo, *args, **kwargs):
+            record = dict(outcome="blocked-by-approval", units_completed=1, when=runner.now().isoformat(),
+                          items=[dict(id="T-50", summary="Waiting", stage="pending", evidence="callback")])
+            runner.publish(self.job(repo.name) / "runs" / "20261224T023000Z.json", record)
+            options = {"one": {}, "two": {"disposition":"human", "receipt":"unrelated"},
+                       "three":{"disposition":"human"}}
+            return "ok", handoff(**options[repo.name]), []
+
+        self.dispatch.side_effect = finish
+        self.invoke()
+        progress = runner.read(self.progress)
+        self.assertEqual([progress[p]["next"] for p in self.paths], ["held", "held", "done"])
+        self.assertFalse(any("progress_at" in row for row in progress.values()))
+
+    def test_inflight_monitor_without_second_dispatch(self):
+        class Clock:
+            def wait(_, seconds):
+                self.clock.return_value += dt.timedelta(seconds=seconds)
+                return False
+        night = runner.Night(self.root)
+        night.monitor(Clock(), self.paths[0], {}, runner.now().timestamp())
+        events = [json.loads(s) for s in (self.root / "routing.jsonl").read_text().splitlines()]
+        self.assertEqual([e["event"] for e in events], ["diagnose", "rebalance", "replan"])
+        self.assertTrue(all(e["next_job"] == "two" for e in events))
+        self.dispatch.assert_not_called()
+
     def test_cutoff_and_scope_of_dispatch(self):
         end = runner.Night(self.root).end
         self.clock.return_value = end - dt.timedelta(minutes=7)

@@ -126,6 +126,16 @@ class QuotaProbeTest(unittest.TestCase):
             with self.subTest(account=account), self.assertRaisesRegex(ValueError, "ChatGPT"):
                 self.probe(account=account)
 
+    def test_pin_checked_before_quota_write(self):
+        with patch.object(codex_quota.subprocess, "Popen") as proc, patch.object(codex_quota, "_responses") as responses:
+            child = proc.return_value.__enter__.return_value
+            child.stdin.write.side_effect = [1, 1, 1, BrokenPipeError()]
+            responses.return_value = iter([dict(id=1, result={}),
+                dict(id=2, result={"account":{"type":"chatgpt", "email":"different@example.org"}})])
+            with self.assertRaisesRegex(ValueError, "pin"):
+                codex_quota.probe("mock", {"NIGHTSHIFT_EXPECT_CODEX_EMAIL":"expected@example.org"})
+            self.assertEqual(child.stdin.write.call_count, 3)
+
     def test_partial_response_does_not_hang(self):
         started = time.monotonic()
         with patch.object(codex_quota, "_TIMEOUT_SECONDS", 1):

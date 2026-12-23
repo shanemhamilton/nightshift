@@ -113,10 +113,15 @@ def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
             return
         model = MODELS[role][HOSTS.index(host)]
         bucket = ("agl-gemini" if model.startswith("gemini") else host)
+        if host == "claude" and focused_enabled(env):
+            bucket = model
         marker = state / (bucket + ".until")
         row = dict(host=host, model=model, bucket=bucket)
         try:
-            if marker.exists() and (until := float(marker.read_text())) > time.time():
+            shared = state / (host + ".until")
+            until = max((float(p.read_text()) for p in {marker, shared} if p.exists()
+                         and (p == marker or host == "claude")), default=0)
+            if until > time.time():
                 yield dict(row, status="cooldown", reset=until)
                 continue
             exe, remaining, reset, *details = inspect_host(host, model, env, deadline)
@@ -132,7 +137,10 @@ def routes(role, providers, state, env, deadline=float("inf"), reserve=0.05):
                     yield row
                     continue
             low_marker = state / (bucket + ".low")
-            if remaining is None and low_marker.exists() and float(low_marker.read_text()) > time.time():
+            warnings = [low_marker]
+            if host == "claude":
+                warnings.append(state / "claude.low")
+            if remaining is None and any(p.exists() and float(p.read_text()) > time.time() for p in warnings):
                 status = "reserve" if focused_enabled(env) else "low"
             row.update(status=status, executable=exe, remaining=remaining, reset=reset)
         except (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError, AttributeError) as exc:
@@ -307,6 +315,12 @@ def preferred(options, state, unknown_last=False):
     for route in options:
         if route["status"] == "reserve":
             reset = route["reset"] or 0
+            if route["host"] == "claude" and route.get("windows"):
+                shared = [w for key, w in route["windows"].items()
+                          if key in ("session", "week") and w["remaining"] <= FOCUSED_RESERVE]
+                if shared:
+                    until = max(w["reset"] or time.time() + 900 for w in shared)
+                    remember(state, "claude.until", until)
             remember(state, route["bucket"] + ".until", reset if reset > time.time() else time.time() + 900)
         elif route["status"] == "low":
             low.append(route)

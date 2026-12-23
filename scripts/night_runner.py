@@ -10,6 +10,8 @@ from pathlib import Path
 import sys
 import tempfile
 import tomllib
+import threading
+import time
 from zoneinfo import ZoneInfo
 
 import approval_digest
@@ -38,7 +40,7 @@ def publish(path, data):
     os.replace(tmp.name, path)
 
 
-def recent_close(job, before, started, *, allow_noop):
+def recent_close(job, before, started, *, disposition, receipt):
     """Only a newly published close in this attempt can support a drained queue."""
     fresh = set(approval_digest.ledger_paths(job / "runs")) - before
     try:
@@ -49,11 +51,21 @@ def recent_close(job, before, started, *, allow_noop):
             return False
         items = latest["items"]
         if latest["outcome"] == "no-op":
-            return allow_noop and latest["units_completed"] == 0 and items == []
-        return (latest["outcome"] in ("success", "blocked-by-approval") and bool(items)
+            return not receipt and disposition == "drained" and latest["units_completed"] == 0 and items == []
+        if disposition == "drained" and (latest["outcome"] != "success" or
+                                         any(i["stage"] == "pending" for i in items)):
+            return False
+        if not (latest["outcome"] in ("success", "blocked-by-approval") and items
                 and all(i["id"].strip() and i["summary"].strip() and i["evidence"].strip()
                         and i["stage"] in ("merged", "delivered", "closed", "pending")
-                        for i in items))
+                        for i in items)):
+            return False
+        if not receipt:
+            return True
+        return any(receipt == item["evidence"].strip() and item["stage"] in ("merged", "closed", "delivered")
+                   for entry in entries if entry.get("outcome") == "success"
+                   and started <= dt.datetime.fromisoformat(entry["when"]) <= now()
+                   for item in entry["items"])
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
 
@@ -198,12 +210,51 @@ Prior checkpoint: {json.dumps(checkpoint)}
             return {**previous, "next": "held", "reason": result}, None
         row = focused.record(previous, answer, epoch)
         advance = row.get("receipt") != previous.get("receipt")
-        if (row["next"] == "done" or advance) and not recent_close(job, before, stamp, allow_noop=not advance):
+        if (row["next"] == "done" or advance) and not recent_close(
+                job, before, stamp, disposition=row.get("disposition"),
+                receipt=row.get("receipt") if advance else None):
             row = {**previous, "next": "held", "reason": "missing fresh closeout evidence"}
         if row["next"] in focused.PRIORITIES and not advance and previous.get("item") == row["item"]:
             row = focused.defer(row, epoch, "unchanged checkpoint, try other eligible work")
         publish(job / "result.txt", answer)
         return row, None
+
+    def monitor(self, stop, path, progress, since):
+        """Watch a long dispatch without ever taking over an active writer's work."""
+        last = max([since] + [r.get("progress_at", since) for r in progress.values()])
+        started = now().timestamp()
+        job = self.state(self.jobs[path])
+        for minutes, event in ((15, "diagnose"), (30, "rebalance"), (60, "replan")):
+            due = last + minutes * 60
+            if due <= started:
+                continue
+            if stop.wait(max(0, due - now().timestamp())):
+                return
+            try:
+                closed = len(list(approval_digest.ledger_paths(job / "runs")))
+                other = focused.select([p for p in self.scope if p != path], progress, now().timestamp())
+                routes = []
+                if event != "diagnose":
+                    # Refresh eligible capacity for the next wave. Never reassign an in-flight task.
+                    role = "worker" if event == "rebalance" else "coordinator"
+                    routes = [{k: row[k] for k in ("host", "status", "reason") if k in row}
+                              for row in router.routes(role, PROVIDERS, self.quota, router.environment(),
+                                                       deadline=time.monotonic() + 25, reserve=.30)]
+                self.audit(event=event, active=job.name, ledgers=closed, routes=routes,
+                           next_job=self.jobs[other]["job"] if other else None)
+            except (ValueError, OSError, KeyError) as exc:
+                self.audit(event="monitor-error", reason=type(exc).__name__)
+
+    def supervise(self, path, previous, seconds, stage, progress, since):
+        stop = threading.Event()
+        monitor = threading.Thread(target=self.monitor, args=(stop, path, progress.copy(), since),
+                                   daemon=True)
+        monitor.start()
+        try:
+            return self.attempt(self.jobs[path], previous, seconds, stage)
+        finally:
+            stop.set()
+            monitor.join(timeout=26)
 
     def run(self):
         progress_file = self.root / "progress.json"
@@ -241,7 +292,7 @@ Prior checkpoint: {json.dumps(checkpoint)}
             progress[path] = focused.start(previous, now().timestamp())
             publish(progress_file, progress)
             served.add(path)
-            row, outage = self.attempt(self.jobs[path], previous, seconds, stage)
+            row, outage = self.supervise(path, previous, seconds, stage, progress, since)
             progress[path] = row
             publish(progress_file, progress)
             if outage is not None:

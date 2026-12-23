@@ -111,12 +111,13 @@ def probe(executable: str, env: dict, deadline: float = float("inf")) -> tuple[f
                     send("initialized")
                     send("account/read", 2, {"refreshToken": False})
                     account = (result(2) or {}).get("account")
-                    verified = isinstance(account, dict) and account.get("type") == "chatgpt"
+                    if isinstance(account, dict) and account.get("type") == "chatgpt":
+                        ok, reason = provider_identity.verify("codex", account, env)
+                        if not ok:
+                            raise ValueError(reason)
+                        verified = True
                 if verified:
                     send("account/rateLimits/read", 3)
-                    ok, reason = provider_identity.verify("codex", account, env)
-                    if not ok:
-                        raise ValueError(reason)
                     reserve = .30 if env.get("NIGHTSHIFT_FOCUSED") == "1" else 0
                     return _allowance(result(3) or {}, reserve)
             finally:

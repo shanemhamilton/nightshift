@@ -227,6 +227,19 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual([attempt["host"] for attempt in attempts], ["codex"])
                 self.execute.assert_called_once()
 
+    def test_sonnet_limit_is_not_an_opus_limit(self):
+        with patch.dict(os.environ, NIGHTSHIFT_FOCUSED="1"):
+            reset = router.time.time() + 3600
+            self.inspect.side_effect = [
+                ("claude", .29, reset, {"week (sonnet)": {"remaining": .29, "reset": reset}}),
+                ("claude", .97, reset, {"week": {"remaining": .97, "reset": reset}}),
+                ("claude", .25, reset, {"week": {"remaining": .25, "reset": reset}})]
+            self.assertEqual(self.dispatch("worker", providers=("claude",))[0], "deferred")
+            self.assertEqual(self.dispatch("coordinator", providers=("claude",))[0], "ok")
+            self.assertEqual(self.dispatch("routine", providers=("claude",))[0], "deferred")
+            self.assertEqual(self.dispatch("review", providers=("claude",))[0], "deferred")
+            self.assertEqual(self.inspect.call_count, 3)
+
     def test_prior_claude_warning_demotes_until_reset(self):
         self.remaining["claude"] = None
         self.state.mkdir()
